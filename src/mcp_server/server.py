@@ -4,13 +4,13 @@ import asyncio
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from analyzer import DependencyGraph
-from retriever.context import Location, find_context, ranked_locations
+from retriever.context import Impact, Location, describe_impact, find_context
+from retriever.issue_locator import BugContext, HybridIssueLocator
 
 from .sandbox import TestReport, run_tests
 
@@ -30,16 +30,16 @@ def _repository(repo_path: str) -> Path:
     return root
 
 
-class Edge(TypedDict):
-    source: str
-    target: str
-    kind: str
+@mcp.tool(annotations=READ_ONLY)
+def locate_bug_context(
+    repo_path: str, issue_description: str, max_chars: int = 8000
+) -> BugContext:
+    """Rank symbols for an issue and return source, impact and related tests.
 
-
-class Impact(TypedDict):
-    nodes: list[Location]
-    edges: list[Edge]
-    affected_files: list[str]
+    max_chars bounds the code_slice including its headers. Metadata is returned separately.
+    """
+    locator = HybridIssueLocator(_repository(repo_path))
+    return locator.locate(issue_description, max_chars)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -47,14 +47,7 @@ def analyze_impact(repo_path: str, symbol_name: str, depth: int = 2) -> Impact:
     """Trace reverse dependencies. Nodes include distance, relative path and line range."""
     index = DependencyGraph.from_directory(_repository(repo_path))
     graph = index.get_impact_subgraph(symbol_name, depth)
-    nodes = ranked_locations(index, graph)
-    return Impact(
-        nodes=nodes,
-        edges=[
-            Edge(source=u, target=v, kind=kind) for u, v, kind in sorted(graph.edges(keys=True))
-        ],
-        affected_files=sorted({node["path"] for node in nodes}),
-    )
+    return describe_impact(index, graph)
 
 
 @mcp.tool(annotations=READ_ONLY)

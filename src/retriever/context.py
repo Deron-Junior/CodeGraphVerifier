@@ -16,6 +16,30 @@ class Location(TypedDict):
     distance: int
 
 
+class Edge(TypedDict):
+    source: str
+    target: str
+    kind: str
+
+
+class Impact(TypedDict):
+    nodes: list[Location]
+    edges: list[Edge]
+    affected_files: list[str]
+
+
+def describe_impact(index: DependencyGraph, graph: nx.MultiDiGraph) -> Impact:
+    """Keep single-symbol and issue-driven MCP results in the same graph format."""
+    nodes = ranked_locations(index, graph)
+    return Impact(
+        nodes=nodes,
+        edges=[
+            Edge(source=u, target=v, kind=kind) for u, v, kind in sorted(graph.edges(keys=True))
+        ],
+        affected_files=sorted({node["path"] for node in nodes}),
+    )
+
+
 def find_context(
     index: DependencyGraph, symbol_name: str, *, depth: int = 2, limit: int = 10
 ) -> list[Location]:

@@ -1,0 +1,160 @@
+"""Lexical issue retrieval and graph-guided source selection, entirely offline."""
+
+import re
+import tokenize
+from pathlib import Path
+from typing import TypedDict
+
+import networkx as nx
+
+# Load native dependencies before FastMCP starts its blocking stdin reader on Windows.
+from rank_bm25 import BM25Plus
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+from analyzer import DependencyGraph
+from analyzer.ast_parser import Symbol
+
+from .context import Impact, describe_impact
+
+# Keep acronyms together in names such as parseHTTPResponse.
+_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_WORD = re.compile(r"[^\W_]+")
+_STOP_WORDS = (
+    "a an and are as at be by for from in is it of on or that the this to was when with "
+    "self cls py src и в во из к на не по при с что это"
+)
+_STOP = frozenset(_STOP_WORDS.split())
+
+
+def _tokens(text: str) -> list[str]:
+    words = _WORD.findall(_BOUNDARY.sub(" ", text).casefold())
+    return [word for word in words if word not in _STOP]
+
+
+def _document(symbol: Symbol) -> list[str]:
+    signature = [symbol.returns, *symbol.bases, *symbol.decorators]
+    for param in symbol.parameters:
+        signature.extend((param.name, param.annotation, param.default))
+    # A local identifier carries more weight than a shared path component.
+    local = symbol.name.rsplit(".", 1)[-1]
+    fields = [local, local, symbol.name, symbol.path.as_posix(), *signature, symbol.docstring]
+    return _tokens(" ".join(filter(None, fields)))
+
+
+class Seed(TypedDict):
+    name: str
+    score: float
+
+
+class BugContext(TypedDict):
+    seeds: list[Seed]
+    code_slice: str
+    impact: Impact
+    related_tests: list[str]
+
+
+class HybridIssueLocator:
+    """Reuse a fitted index across queries on the same repository snapshot."""
+
+    def __init__(self, index: DependencyGraph | str | Path):
+        self.index = (
+            index
+            if isinstance(index, DependencyGraph)
+            else DependencyGraph.from_directory(index)
+        )
+        self.names = sorted(self.index.project.symbols)
+        documents = [_document(self.index.project.symbols[name]) for name in self.names]
+        self._bm25 = None
+        if not any(documents):
+            return
+
+        # No delta bonus for absent terms. IDF stays positive even on tiny projects.
+        self._bm25 = BM25Plus(documents, delta=0)
+        self._vectorizer = TfidfVectorizer(analyzer=str.split, sublinear_tf=True, norm="l2")
+        self._matrix = self._vectorizer.fit_transform(" ".join(doc) for doc in documents)
+
+    def search(self, issue_description: str, top_k: int = 5) -> list[Seed]:
+        """Rank matching symbols by equally weighted, peak-normalized lexical scores."""
+        if top_k < 1:
+            raise ValueError("top_k must be positive")
+        if self._bm25 is None:
+            return []
+        # BM25 scans the corpus once per term. Discard unknown words from long reports.
+        terms = [
+            term
+            for term in dict.fromkeys(_tokens(issue_description))
+            if term in self._vectorizer.vocabulary_
+        ]
+        if not terms:
+            return []
+        query = self._vectorizer.transform([" ".join(terms)])
+        # Both operands have unit L2 norm, so this sparse dot product is cosine similarity.
+        cosine = (self._matrix @ query.T).toarray().ravel()
+        bm25 = self._bm25.get_scores(terms)
+        scores = 0.5 * (bm25 / bm25.max() + cosine / cosine.max())
+        ranked = sorted(scores.nonzero()[0], key=lambda i: (-scores[i], self.names[i]))
+        return [
+            Seed(name=self.names[i], score=round(float(scores[i]), 6)) for i in ranked[:top_k]
+        ]
+
+    def locate(
+        self, issue_description: str, max_chars: int = 8000, *, top_k: int = 3, depth: int = 2
+    ) -> BugContext:
+        """Expand seeds and return a bounded source slice plus structured graph metadata."""
+        if max_chars < 0 or depth < 0:
+            raise ValueError("max_chars and depth must be non-negative")
+        seeds = self.search(issue_description, top_k)
+        distances: dict[str, int] = {}
+        tests: set[str] = set()
+        for seed in seeds:
+            subgraph = self.index.get_impact_subgraph(seed["name"], depth)
+            for name, distance in subgraph.nodes(data="distance"):
+                distances[name] = min(distance, distances.get(name, distance))
+            tests.update(self.index.find_related_tests(seed["name"]))
+
+        graph = self.index.graph.subgraph(distances).copy()
+        nx.set_node_attributes(graph, distances, "distance")
+        impact = describe_impact(self.index, graph)
+        names = [seed["name"] for seed in seeds]
+        names.extend(
+            node["name"]
+            for node in impact["nodes"]
+            if node["distance"] and node["kind"] in {"function", "method"}
+        )
+        names.extend(sorted(tests))
+        return BugContext(
+            seeds=seeds,
+            code_slice=self._slice(list(dict.fromkeys(names)), max_chars),
+            impact=impact,
+            related_tests=sorted(tests),
+        )
+
+    def _slice(self, names: list[str], budget: int) -> str:
+        """Prefer seed definitions, avoid overlapping ranges and count headers in the budget."""
+        files: dict[Path, list[str]] = {}
+        included: dict[Path, list[tuple[int, int]]] = {}
+        chunks = []
+        for name in names:
+            if not budget:
+                break
+            symbol = self.index.project.symbols[name]
+            path, start, end = symbol.path, symbol.line, symbol.end_line
+            ranges = included.setdefault(path, [])
+            if any(start <= last and end >= first for first, last in ranges):
+                continue
+            if path not in files:
+                with tokenize.open(self.index.project.root / path) as source:
+                    files[path] = source.readlines()
+            code = "".join(files[path][start - 1 : end]).rstrip()
+            if not code:
+                continue
+            header = ("\n\n" if chunks else "") + f"# {path.as_posix()}:{start}  {name}\n"
+            if len(header) >= budget:
+                if not chunks:
+                    chunks.append(code[:budget])
+                break
+            chunk = header + code[: budget - len(header)]
+            chunks.append(chunk)
+            budget -= len(chunk)
+            ranges.append((start, end))
+        return "".join(chunks)

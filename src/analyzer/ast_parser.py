@@ -67,6 +67,7 @@ class Symbol:
     calls: list[Call] = field(default_factory=list)
     # Simple local assignments such as "service = Service()".
     bindings: dict[str, str | None] = field(default_factory=dict)
+    docstring: str = ""
 
 
 @dataclass
@@ -119,6 +120,7 @@ class _Visitor(ast.NodeVisitor):
             node.lineno,
             node.end_lineno or node.lineno,
             decorators=decorators,
+            docstring=ast.get_docstring(node) or "",
         )
 
     def _body(self, symbol: Symbol, body: list[ast.stmt]) -> None:
@@ -207,7 +209,13 @@ class ASTParser:
             raise NotADirectoryError(root)
         project = Project(root)
         for directory, dirs, files in os.walk(root):
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in self.ignored)
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if not d.startswith(".")
+                and d not in self.ignored
+                and not (Path(directory) / d).is_junction()
+            )
             for filename in sorted(files):
                 path = Path(directory) / filename
                 if filename.endswith(".py") and not path.is_symlink():
@@ -241,6 +249,7 @@ class ASTParser:
             project.errors[relative] = str(exc)
             return
         module = Symbol(name, "module", name, None, relative, 1, max(1, len(code.splitlines())))
+        module.docstring = ast.get_docstring(tree) or ""
         project.symbols[name] = module
         package = name if package_init else name.rpartition(".")[0]
         _Visitor(project, module, package).visit(tree)

@@ -6,7 +6,7 @@ CodeGraphVerifier reads a repository with Python’s `ast` module, builds a dire
 dependency graph and traces a proposed change back to callers and tests.
 It can analyse a checkout without importing or executing its code.
 
-**Python 3.12+** · **NetworkX** · **FastMCP** · [Quick start](#quick-start) · [MCP Integration](#mcp-integration) · [Research plan](#research-plan)
+**Python 3.12+** · **NetworkX** · **FastMCP** · [Quick start](#quick-start) · [Issue retrieval](#issue-retrieval) · [MCP Integration](#mcp-integration) · [Research plan](#research-plan)
 
 ## A change in three hops
 
@@ -68,6 +68,43 @@ print(impact.number_of_nodes(), index.find_circular_dependencies())
 print(index.project.errors)  # Files skipped due to syntax, encoding or I/O errors
 ```
 
+## Issue retrieval
+
+Start with a bug report when the affected symbol is unknown. Try this query
+against CodeGraphVerifier itself.
+
+```python
+from retriever.issue_locator import HybridIssueLocator
+
+locator = HybridIssueLocator(".")
+issue = "pytest exceeds timeout and leaves child processes running"
+result = locator.locate(issue, top_k=3, depth=2, max_chars=4000)
+print(result["seeds"][0]["name"])  # mcp_server.sandbox._stop
+print(result["code_slice"])
+print(result["impact"]["affected_files"], result["related_tests"])
+assert len(result["code_slice"]) <= 4000
+```
+
+1. **Index.** Each module, class, function and method gets a document with its
+   qualified name, path, signature details and docstring. Identifier splitting
+   turns `parseHTTPResponse` and `parse_http_response` into the same three words.
+2. **Rank.** BM25+ and TF-IDF cosine similarity each contribute half of the score
+   after scaling by the best match for that query. Scores are relative to the
+   query. Use `locator.search(issue, top_k=5)` for just the ranked candidates.
+3. **Expand.** The locator merges reverse dependencies using the shortest
+   distance from any seed. It collects related tests along call paths even
+   beyond the impact depth.
+4. **Read.** The slice starts with the highest-ranked definitions, followed by
+   callers and tests where space permits. The character budget includes source
+   headers and separators. The final snippet may be cut short. Graph metadata,
+   seed scores and test names are returned separately. Use `max_chars=0` for
+   metadata alone.
+
+Retrieval runs locally with `rank-bm25` and scikit-learn. It downloads no model
+weights and uses no embedding API. Queries need some vocabulary in common with
+the indexed documents. No overlap produces an empty result. Reuse a locator for
+multiple queries and rebuild it after editing the working tree.
+
 ## Architecture
 
 | Layer | Responsibility |
@@ -76,7 +113,8 @@ print(index.project.errors)  # Files skipped due to syntax, encoding or I/O erro
 | [Name resolver](src/analyzer/_resolver.py) | Link local names, aliases, re-exports, simple instances, `self`, `cls` and zero-argument `super()` to project definitions. |
 | [Dependency graph](src/analyzer/dependency_graph.py) | Store typed edges in a NetworkX `MultiDiGraph` and run impact, cycle and test queries. |
 | [Retriever](src/retriever/context.py) | Rank source locations by distance. Prefer specific definitions over entire modules at equal distance. |
-| [MCP server](src/mcp_server/server.py) | Expose four FastMCP tools over stdio with structured responses. |
+| [Issue locator](src/retriever/issue_locator.py) | Rank entry points from a bug description and build a bounded slice of source code. |
+| [MCP server](src/mcp_server/server.py) | Expose five FastMCP tools over stdio with structured responses. |
 | [Test verifier](src/mcp_server/sandbox.py) | Translate graph names into pytest targets and run tests in a disposable copy. |
 
 The parser treats a top-level `src/` directory as an import root unless it is
@@ -123,16 +161,21 @@ use the absolute path to `.venv/bin/python`.
 Merge this table into [`~/.codex/config.toml`](https://developers.openai.com/codex/mcp/).
 
 ```toml
-[mcp_servers.codegraphverifier]
+[mcp_servers.codegraph-verifier]
 command = "G:/AI_projects/CodeGraphVerifier/.venv/Scripts/python.exe"
 args = ["-I", "-m", "mcp_server.server"]
 startup_timeout_sec = 20
 tool_timeout_sec = 90
 
-[mcp_servers.codegraphverifier.env]
-CGV_REPO_ROOT = "G:/AI_projects/CodeGraphVerifier"
-CGV_TEST_TIMEOUT = "60"
+# Optional restriction to a single trusted checkout
+# [mcp_servers.codegraph-verifier.env]
+# CGV_REPO_ROOT = "G:/AI_projects/CodeGraphVerifier"
+# CGV_TEST_TIMEOUT = "60"
 ```
+
+Check the registration with `codex mcp get codegraph-verifier --json`.
+In a new chat, try asking the agent to use `locate_bug_context` on this checkout
+for the issue above and explain the first match before making changes.
 
 ### Claude Desktop
 
@@ -143,7 +186,7 @@ and restart Claude Desktop.
 ```json
 {
   "mcpServers": {
-    "codegraphverifier": {
+    "codegraph-verifier": {
       "command": "G:/AI_projects/CodeGraphVerifier/.venv/Scripts/python.exe",
       "args": ["-I", "-m", "mcp_server.server"],
       "env": {
@@ -163,6 +206,7 @@ Each request reads the current working tree, including uncommitted changes.
 
 | Tool | Additional arguments | Structured response |
 | --- | --- | --- |
+| `locate_bug_context` | `issue_description`, optional `max_chars` (default 8000) | Up to three ranked seeds, code slice, merged impact graph at depth two and related tests |
 | `analyze_impact` | `symbol_name`, optional `depth` (default 2) | Nodes with distances, relative paths and inclusive line ranges, typed edges and sorted affected files |
 | `find_related_tests` | `symbol_name` | Sorted dotted test names in `structuredContent.result` |
 | `find_cycles` | None | Separate `imports` and `calls` cycle lists |
@@ -206,6 +250,7 @@ No accuracy improvement has been measured yet.
 - [x] Return bounded, ranked source locations from local tool handlers.
 - [x] Register MCP tools and exercise them through a stdio client.
 - [x] Verify selected tests in a temporary checkout with a subprocess timeout.
+- [x] Locate graph entry points from natural-language issues with BM25+ and TF-IDF.
 - [ ] Benchmark retrieval and repair under a fixed token budget.
 - [ ] Add incremental indexing and improve dispatch resolution.
 

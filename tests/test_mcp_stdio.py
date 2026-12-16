@@ -25,7 +25,8 @@ def repo(tmp_path: Path) -> Path:
         "import helper\n\ndef increment(n):\n    return n + 1\n", encoding="utf-8"
     )
     (root / "src/helper.py").write_text(
-        "import core\n\ndef adjust(n):\n    return core.increment(n)\n\n"
+        'import core\n\ndef adjust(n):\n    """Update the delivery counter."""\n'
+        "    return core.increment(n)\n\n"
         "def recurse():\n    return recurse()\n",
         encoding="utf-8",
     )
@@ -83,11 +84,28 @@ async def test_stdio_graph_tools(repo: Path):
         tools = (await session.list_tools()).tools
         assert {tool.name for tool in tools} == {
             "analyze_impact",
+            "locate_bug_context",
             "find_related_tests",
             "find_cycles",
             "verify_patch_in_sandbox",
         }
         assert all(tool.outputSchema for tool in tools)
+        context = await call(
+            session,
+            repo,
+            "locate_bug_context",
+            issue_description="The delivery counter stays unchanged",
+            max_chars=120,
+        )
+        assert context["seeds"][0]["name"] == "helper.adjust"
+        assert "def adjust" in context["code_slice"]
+        assert len(context["code_slice"]) <= 120
+        assert context["related_tests"] == ["tests.test_values.test_indirect"]
+        assert context["impact"]["affected_files"] == [
+            "src/core.py",
+            "src/helper.py",
+            "tests/test_values.py",
+        ]
         impact = await call(session, repo, "analyze_impact", symbol_name="core.increment")
         nodes = {node["name"]: node for node in impact["nodes"]}
         assert nodes["core.increment"]["distance"] == 0
