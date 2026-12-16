@@ -8,15 +8,22 @@ version = "0.1.0"
 description = "Static Python dependency graphs for targeted code retrieval and test selection"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["networkx>=3.3,<4"]
+dependencies = [
+    "mcp>=1.12,<2",
+    "networkx>=3.3,<4",
+    "pytest>=8.2,<10",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3.12",
     "Topic :: Software Development :: Testing",
 ]
 
+[project.scripts]
+codegraphverifier = "mcp_server.server:main"
+
 [project.optional-dependencies]
-test = ["pytest>=8.2,<10"]
+test = ["anyio>=4.5,<5"]
 
 [project.urls]
 Repository = "https://github.com/Deron-Junior/CodeGraphVerifier"

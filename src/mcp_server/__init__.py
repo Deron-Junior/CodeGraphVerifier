@@ -1,1 +1,1 @@
-"""Reserved for the MCP transport. No server starts on import."""
+"""CodeGraphVerifier stdio tools. Importing the package does not start a server."""

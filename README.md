@@ -6,7 +6,7 @@ CodeGraphVerifier reads a repository with Python’s `ast` module, builds a dire
 dependency graph and traces a proposed change back to callers and tests.
 It can analyse a checkout without importing or executing its code.
 
-**Python 3.12+** · **NetworkX** · **Alpha** · [Quick start](#quick-start) · [Research plan](#research-plan)
+**Python 3.12+** · **NetworkX** · **FastMCP** · [Quick start](#quick-start) · [MCP Integration](#mcp-integration) · [Research plan](#research-plan)
 
 ## A change in three hops
 
@@ -76,7 +76,8 @@ print(index.project.errors)  # Files skipped due to syntax, encoding or I/O erro
 | [Name resolver](src/analyzer/_resolver.py) | Link local names, aliases, re-exports, simple instances, `self`, `cls` and zero-argument `super()` to project definitions. |
 | [Dependency graph](src/analyzer/dependency_graph.py) | Store typed edges in a NetworkX `MultiDiGraph` and run impact, cycle and test queries. |
 | [Retriever](src/retriever/context.py) | Rank source locations by distance. Prefer specific definitions over entire modules at equal distance. |
-| [MCP scaffold](src/mcp_server/server.py) | Provide JSON-compatible Python handlers for impact, related tests and cycles. MCP transport and tool registration are planned. |
+| [MCP server](src/mcp_server/server.py) | Expose four FastMCP tools over stdio with structured responses. |
+| [Test verifier](src/mcp_server/sandbox.py) | Translate graph names into pytest targets and run tests in a disposable copy. |
 
 The parser treats a top-level `src/` directory as an import root unless it is
 itself a package. A package’s `__init__.py` represents the package node.
@@ -106,6 +107,90 @@ pytest fixtures or collection hooks. Use the results to prioritise checks and ru
 the full suite before merging. Enumerating all simple cycles can be expensive in
 densely connected repositories.
 
+## MCP Integration
+
+Install with the quick start above. The client launches the [official Python SDK](https://github.com/modelcontextprotocol/python-sdk)
+server over stdio. The installed `codegraphverifier` command and
+`python -I -m mcp_server.server` start the same server.
+
+The examples use a Windows checkout at `G:/AI_projects/CodeGraphVerifier`.
+Replace the interpreter path if your installation is elsewhere. Set
+`CGV_REPO_ROOT` to the trusted checkout you want to analyse. On macOS or Linux
+use the absolute path to `.venv/bin/python`.
+
+### Codex
+
+Merge this table into [`~/.codex/config.toml`](https://developers.openai.com/codex/mcp/).
+
+```toml
+[mcp_servers.codegraphverifier]
+command = "G:/AI_projects/CodeGraphVerifier/.venv/Scripts/python.exe"
+args = ["-I", "-m", "mcp_server.server"]
+startup_timeout_sec = 20
+tool_timeout_sec = 90
+
+[mcp_servers.codegraphverifier.env]
+CGV_REPO_ROOT = "G:/AI_projects/CodeGraphVerifier"
+CGV_TEST_TIMEOUT = "60"
+```
+
+### Claude Desktop
+
+Open **Settings → Developer → Edit Config**, merge this entry into
+[`claude_desktop_config.json`](https://modelcontextprotocol.io/docs/develop/connect-local-servers)
+and restart Claude Desktop.
+
+```json
+{
+  "mcpServers": {
+    "codegraphverifier": {
+      "command": "G:/AI_projects/CodeGraphVerifier/.venv/Scripts/python.exe",
+      "args": ["-I", "-m", "mcp_server.server"],
+      "env": {
+        "CGV_REPO_ROOT": "G:/AI_projects/CodeGraphVerifier",
+        "CGV_TEST_TIMEOUT": "60"
+      }
+    }
+  }
+}
+```
+
+### Agent workflow
+
+Supply the absolute checkout path as `repo_path` on every call.
+The optional `CGV_REPO_ROOT` restricts which checkout paths the server accepts.
+Each request reads the current working tree, including uncommitted changes.
+
+| Tool | Additional arguments | Structured response |
+| --- | --- | --- |
+| `analyze_impact` | `symbol_name`, optional `depth` (default 2) | Nodes with distances, relative paths and inclusive line ranges, typed edges and sorted affected files |
+| `find_related_tests` | `symbol_name` | Sorted dotted test names in `structuredContent.result` |
+| `find_cycles` | None | Separate `imports` and `calls` cycle lists |
+| `verify_patch_in_sandbox` | Optional `test_targets` | Status, counts, elapsed seconds, exit code, timeout flag, resolved pytest targets and error log |
+
+For example, ask the agent to find tests for `retriever.context.find_context`,
+then pass the returned names directly to `verify_patch_in_sandbox`. You can also
+supply pytest node IDs such as `tests/test_tools.py::test_context_locations_and_limits`.
+**Omitting targets or sending an empty list runs the full suite.** Invalid names
+produce a tool error. A failing test returns a normal report with `status: "failed"`.
+
+### Verification boundaries
+
+Use the verifier only on **trusted repositories**. It runs pytest with the
+server's interpreter in a temporary copy with a reduced environment, separate
+home and temporary directories, and a 60-second subprocess timeout by default.
+Set `CGV_TEST_TIMEOUT` in seconds and allow extra time in the client for copying
+and cleanup. The report includes up to 16 KiB of captured output on failure.
+Install the project's test dependencies in the server environment first.
+
+The copy skips VCS metadata, virtual environments, caches, symlinks, junctions
+and common dotenv files. The subprocess retains host permissions, including
+network and absolute filesystem access. Use an external container or VM when
+stronger isolation is required.
+
+Run `python -m pytest -v tests/test_mcp_stdio.py` to check tool discovery,
+selection, failure reporting and timeout recovery with a real stdio client.
+
 ## Research plan
 
 Can a graph help an agent repair more bugs within the same context budget?
@@ -119,7 +204,8 @@ No accuracy improvement has been measured yet.
 - [x] Parse Python projects and resolve common cross-file dependencies.
 - [x] Trace impact, identify cycles and select related tests.
 - [x] Return bounded, ranked source locations from local tool handlers.
-- [ ] Register MCP tools and exercise them through a stdio client.
+- [x] Register MCP tools and exercise them through a stdio client.
+- [x] Verify selected tests in a temporary checkout with a subprocess timeout.
 - [ ] Benchmark retrieval and repair under a fixed token budget.
 - [ ] Add incremental indexing and improve dispatch resolution.
 
