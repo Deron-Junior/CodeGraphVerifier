@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codegraphverifier"
+version = "0.1.0"
+description = "Static Python dependency graphs for targeted code retrieval and test selection"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["networkx>=3.3,<4"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.2,<10"]
+
+[project.urls]
+Repository = "https://github.com/Deron-Junior/CodeGraphVerifier"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 96
