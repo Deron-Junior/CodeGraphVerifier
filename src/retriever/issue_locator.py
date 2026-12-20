@@ -2,6 +2,7 @@
 
 import re
 import tokenize
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
 
@@ -26,7 +27,7 @@ _STOP_WORDS = (
 _STOP = frozenset(_STOP_WORDS.split())
 
 
-def _tokens(text: str) -> list[str]:
+def tokenize_text(text: str) -> list[str]:
     words = _WORD.findall(_BOUNDARY.sub(" ", text).casefold())
     return [word for word in words if word not in _STOP]
 
@@ -38,7 +39,7 @@ def _document(symbol: Symbol) -> list[str]:
     # A local identifier carries more weight than a shared path component.
     local = symbol.name.rsplit(".", 1)[-1]
     fields = [local, local, symbol.name, symbol.path.as_posix(), *signature, symbol.docstring]
-    return _tokens(" ".join(filter(None, fields)))
+    return tokenize_text(" ".join(filter(None, fields)))
 
 
 class Seed(TypedDict):
@@ -51,6 +52,23 @@ class BugContext(TypedDict):
     code_slice: str
     impact: Impact
     related_tests: list[str]
+
+
+@dataclass(frozen=True)
+class RetrievalPlan:
+    seeds: list[Seed]
+    impact: Impact
+    related_tests: list[str]
+    names: list[str]
+
+
+@dataclass(frozen=True)
+class SourceChunk:
+    """Source prefix with an exact origin, even when the budget cuts a line short."""
+
+    name: str
+    header: str
+    code: str
 
 
 class HybridIssueLocator:
@@ -82,7 +100,7 @@ class HybridIssueLocator:
         # BM25 scans the corpus once per term. Discard unknown words from long reports.
         terms = [
             term
-            for term in dict.fromkeys(_tokens(issue_description))
+            for term in dict.fromkeys(tokenize_text(issue_description))
             if term in self._vectorizer.vocabulary_
         ]
         if not terms:
@@ -103,6 +121,17 @@ class HybridIssueLocator:
         """Expand seeds and return a bounded source slice plus structured graph metadata."""
         if max_chars < 0 or depth < 0:
             raise ValueError("max_chars and depth must be non-negative")
+        plan = self.plan(issue_description, top_k=top_k, depth=depth)
+        chunks = self.slice_sources(plan.names, max_chars)
+        return BugContext(
+            seeds=plan.seeds,
+            code_slice="".join(chunk.header + chunk.code for chunk in chunks),
+            impact=plan.impact,
+            related_tests=plan.related_tests,
+        )
+
+    def plan(self, issue_description: str, *, top_k: int = 3, depth: int = 2) -> RetrievalPlan:
+        """Expand ranked seeds once so several budgets can reuse the same ordering."""
         seeds = self.search(issue_description, top_k)
         distances: dict[str, int] = {}
         tests: set[str] = set()
@@ -122,15 +151,12 @@ class HybridIssueLocator:
             if node["distance"] and node["kind"] in {"function", "method"}
         )
         names.extend(sorted(tests))
-        return BugContext(
-            seeds=seeds,
-            code_slice=self._slice(list(dict.fromkeys(names)), max_chars),
-            impact=impact,
-            related_tests=sorted(tests),
-        )
+        return RetrievalPlan(seeds, impact, sorted(tests), list(dict.fromkeys(names)))
 
-    def _slice(self, names: list[str], budget: int) -> str:
+    def slice_sources(self, names: list[str], budget: int) -> list[SourceChunk]:
         """Prefer seed definitions, avoid overlapping ranges and count headers in the budget."""
+        if budget < 0:
+            raise ValueError("budget must be non-negative")
         files: dict[Path, list[str]] = {}
         included: dict[Path, list[tuple[int, int]]] = {}
         chunks = []
@@ -151,10 +177,10 @@ class HybridIssueLocator:
             header = ("\n\n" if chunks else "") + f"# {path.as_posix()}:{start}  {name}\n"
             if len(header) >= budget:
                 if not chunks:
-                    chunks.append(code[:budget])
+                    chunks.append(SourceChunk(name, "", code[:budget]))
                 break
-            chunk = header + code[: budget - len(header)]
+            chunk = SourceChunk(name, header, code[: budget - len(header)])
             chunks.append(chunk)
-            budget -= len(chunk)
+            budget -= len(header) + len(chunk.code)
             ranges.append((start, end))
-        return "".join(chunks)
+        return chunks

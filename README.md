@@ -6,7 +6,7 @@ CodeGraphVerifier reads a repository with Python’s `ast` module, builds a dire
 dependency graph and traces a proposed change back to callers and tests.
 It can analyse a checkout without importing or executing its code.
 
-**Python 3.12+** · **NetworkX** · **FastMCP** · [Quick start](#quick-start) · [Issue retrieval](#issue-retrieval) · [MCP Integration](#mcp-integration) · [Research plan](#research-plan)
+**Python 3.12+** · **NetworkX** · **FastMCP** · [Quick start](#quick-start) · [Issue retrieval](#issue-retrieval) · [MCP Integration](#mcp-integration) · [Benchmark](#fixed-budget-benchmark)
 
 ## A change in three hops
 
@@ -235,13 +235,45 @@ stronger isolation is required.
 Run `python -m pytest -v tests/test_mcp_stdio.py` to check tool discovery,
 selection, failure reporting and timeout recovery with a real stdio client.
 
+## Fixed-budget benchmark
+
+After the quick start, run from the checkout root. The benchmark builds five
+synthetic projects in temporary directories and runs offline. Omit `--output`
+for a table only or pass `--budgets 500 1000` to change the character limits.
+
+```sh
+python -m benchmarks.run_benchmark --output benchmarks/results.json
+```
+
+In a local Python 3.12.16 run, **graph retrieval reached 80% mean test recall at
+2,000 characters**. Each project has equal weight. The cap includes headers and
+separators. The last two columns show actual mean characters and estimated tokens
+per slice, using four characters per token.
+
+| Cap | Method | Symbol recall | File recall | Test recall | Test precision | Avg chars | ≈ tokens |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2000 | `text_grep` | 54.2% | 48.3% | 40.0% | 16.7% | 875.0 | 219 |
+| 2000 | `lexical_only` | 45.2% | 37.6% | 20.0% | 6.7% | 530.0 | 133 |
+| 2000 | `graph_hybrid` | 90.9% | 86.7% | 80.0% | 46.7% | 1065.6 | 267 |
+| 4000 | `text_grep` | 63.3% | 52.1% | 40.0% | 16.7% | 1161.2 | 291 |
+| 4000 | `lexical_only` | 45.2% | 37.6% | 20.0% | 6.7% | 530.0 | 133 |
+| 4000 | `graph_hybrid` | 100.0% | 93.3% | 84.0% | 66.7% | 1465.6 | 367 |
+| 8000 | `text_grep` | 63.3% | 52.1% | 40.0% | 16.7% | 1161.2 | 291 |
+| 8000 | `lexical_only` | 45.2% | 37.6% | 20.0% | 6.7% | 530.0 | 133 |
+| 8000 | `graph_hybrid` | 100.0% | 100.0% | 100.0% | 66.7% | 1847.8 | 462 |
+
+Only complete test definitions in the slice are eligible. The graph method
+also requires a call path to a seed. Larger budgets improved test recall in
+one project where ten reports share a broken duration calculation. This small
+synthetic run measures retrieval only. Patch success on historical bugs remains
+an open question. See [cases and scoring](benchmarks/README.md).
+
 ## Research plan
 
 Can a graph help an agent repair more bugs within the same context budget?
 Compare graph retrieval with text search on historical bugs. Measure retrieval
 recall, regressions, tokens consumed and the share of patches that pass the
 full suite. The [benchmark protocol](benchmarks/README.md) defines the comparison.
-No accuracy improvement has been measured yet.
 
 ## Roadmap
 
@@ -251,7 +283,8 @@ No accuracy improvement has been measured yet.
 - [x] Register MCP tools and exercise them through a stdio client.
 - [x] Verify selected tests in a temporary checkout with a subprocess timeout.
 - [x] Locate graph entry points from natural-language issues with BM25+ and TF-IDF.
-- [ ] Benchmark retrieval and repair under a fixed token budget.
+- [x] Benchmark synthetic retrieval under fixed character budgets.
+- [ ] Benchmark retrieval and repair on historical bugs under a fixed token budget.
 - [ ] Add incremental indexing and improve dispatch resolution.
 
 ## Contributing
