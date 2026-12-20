@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import tokenize
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from math import ceil
@@ -33,33 +34,39 @@ class Selection:
     chars: int
 
 
-def rankings(locator: HybridIssueLocator, issue: str) -> dict[str, Ranking]:
-    """Only issue text and repository data enter the three retrieval strategies."""
+def rank(locator: HybridIssueLocator, issue: str, method: str) -> Ranking:
+    """Run one strategy independently so its warm latency can be measured."""
     project = locator.index.project
+    if method == "graph_hybrid":
+        plan = locator.plan(issue, top_k=3, depth=2)
+        return Ranking(plan.names, plan.related_tests)
+    if method == "lexical_only":
+        lexical = locator.search(issue, top_k=max(1, len(project.symbols)))
+        return Ranking([seed["name"] for seed in lexical])
+    if method != "text_grep":
+        raise ValueError(f"Unknown strategy: {method}")
     terms = set(tokenize_text(issue))
     matches = []
     for symbol in project.symbols.values():
         if symbol.kind != "module":
             continue
-        source = (project.root / symbol.path).read_text(encoding="utf-8")
+        with tokenize.open(project.root / symbol.path) as stream:
+            source = stream.read()
         hits = [token for token in tokenize_text(source) if token in terms]
         if hits:
             matches.append((-len(set(hits)), -len(hits), symbol.name))
 
-    # Let the lexical baseline use every positive match, even beyond three seeds.
-    lexical = locator.search(issue, top_k=max(1, len(project.symbols)))
-    plan = locator.plan(issue, top_k=3, depth=2)
-    return {
-        "text_grep": Ranking([name for _, _, name in sorted(matches)]),
-        "lexical_only": Ranking([seed["name"] for seed in lexical]),
-        "graph_hybrid": Ranking(plan.names, plan.related_tests),
-    }
+    return Ranking([name for _, _, name in sorted(matches)])
+
+
+def rankings(locator: HybridIssueLocator, issue: str) -> dict[str, Ranking]:
+    return {method: rank(locator, issue, method) for method in METHODS}
 
 
 def selection(locator: HybridIssueLocator, chunks: list[SourceChunk]) -> Selection:
     """Credit only full definitions, including definitions inside whole-file chunks."""
     project = locator.index.project
-    files, symbols, tests = set(), set(), set()
+    files, symbols, tests = set(), {}, set()
     chars = 0
     for chunk in chunks:
         origin = project.symbols[chunk.name]
@@ -67,7 +74,8 @@ def selection(locator: HybridIssueLocator, chunks: list[SourceChunk]) -> Selecti
         if not chunk.code.strip():
             continue
         files.add(origin.path.as_posix())
-        lines = (project.root / origin.path).read_text(encoding="utf-8").splitlines(True)
+        with tokenize.open(project.root / origin.path) as stream:
+            lines = stream.readlines()
         for name, item in project.symbols.items():
             if (
                 item.path != origin.path
@@ -85,8 +93,9 @@ def selection(locator: HybridIssueLocator, chunks: list[SourceChunk]) -> Selecti
             ):
                 tests.add(name)
             else:
-                symbols.add(name)
-    return Selection(sorted(symbols), sorted(files), sorted(tests), chars)
+                # Dict insertion order preserves chunk rank, then AST declaration order.
+                symbols[name] = None
+    return Selection(list(symbols), sorted(files), sorted(tests), chars)
 
 
 def metrics(case: Case, found: Selection) -> dict[str, float]:
@@ -121,7 +130,9 @@ def run_benchmark(budgets: Iterable[int] = BUDGETS) -> dict:
                     tests = visible.tests
                     if ranking.related_tests is not None:
                         tests = sorted(set(tests).intersection(ranking.related_tests))
-                    found = Selection(visible.symbols, visible.files, tests, visible.chars)
+                    found = Selection(
+                        sorted(visible.symbols), visible.files, tests, visible.chars
+                    )
                     if found.chars > budget:
                         raise AssertionError(
                             f"Budget exceeded: {case.name}, {method}, {budget}"

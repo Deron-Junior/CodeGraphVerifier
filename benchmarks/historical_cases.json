@@ -1,0 +1,47 @@
+[
+  {
+    "task_id": "cgv-diamond",
+    "repo_path": "..",
+    "parent_commit": "8200dab3f421b2b6f87025b092b2720e23f82c2b",
+    "fix_commit": "0080a5f7d6922f626d0b845ea659cb386f7797fc",
+    "issue_description": "Resolver.member selects the wrong inherited method in a diamond. A later base overrides the common ancestor, but calls through self and super go to the ancestor.",
+    "reference_symbols": [
+      "analyzer._resolver.Resolver.member",
+      "analyzer._resolver.Resolver._member",
+      "analyzer._resolver.Resolver.resolve"
+    ],
+    "regression_tests": [
+      "tests/test_incremental_and_dispatch.py::test_c3_diamond_and_inconsistent_orders"
+    ],
+    "seed_hint": "analyzer._resolver.Resolver.member"
+  },
+  {
+    "task_id": "cgv-parameters",
+    "repo_path": "..",
+    "parent_commit": "8200dab3f421b2b6f87025b092b2720e23f82c2b",
+    "fix_commit": "0080a5f7d6922f626d0b845ea659cb386f7797fc",
+    "issue_description": "Method calls on annotated parameters and local variables are missing from the dependency graph. A receiver with a union type must remain unresolved.",
+    "reference_symbols": [
+      "analyzer._resolver.Resolver._name",
+      "analyzer.ast_parser._Visitor.visit_AnnAssign"
+    ],
+    "regression_tests": [
+      "tests/test_incremental_and_dispatch.py::test_parameter_and_local_types_reject_ambiguous_values"
+    ]
+  },
+  {
+    "task_id": "cgv-fields",
+    "repo_path": "..",
+    "parent_commit": "8200dab3f421b2b6f87025b092b2720e23f82c2b",
+    "fix_commit": "0080a5f7d6922f626d0b845ea659cb386f7797fc",
+    "issue_description": "Calls through instance attributes are missing even when the constructor assigns a known service to self or the class declares the field type.",
+    "reference_symbols": [
+      "analyzer.ast_parser._Visitor._bind",
+      "analyzer.ast_parser._Visitor.visit_Assign",
+      "analyzer._resolver.Resolver.resolve"
+    ],
+    "regression_tests": [
+      "tests/test_incremental_and_dispatch.py::test_instance_fields_from_constructor_and_class"
+    ]
+  }
+]

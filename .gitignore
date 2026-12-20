@@ -37,6 +37,7 @@ htmlcov/
 .uv-cache/
 .cgv_cache/
 /benchmarks/results.json
+/benchmarks/historical_results.json
 
 # Editors and OS files
 .idea/

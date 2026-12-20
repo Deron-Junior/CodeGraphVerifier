@@ -308,8 +308,35 @@ per slice, using four characters per token.
 Only complete test definitions in the slice are eligible. The graph method
 also requires a call path to a seed. Larger budgets improved test recall in
 one project where ten reports share a broken duration calculation. This small
-synthetic run measures retrieval only. Patch success on historical bugs remains
-an open question. See [cases and scoring](benchmarks/README.md).
+synthetic run measures retrieval only. See [cases and scoring](benchmarks/README.md).
+
+## Historical bugs
+
+Run from a local clone containing the pinned Git history. The first command
+checks each failure on both revisions. The second evaluates supplied patches.
+Both execute repository code, so use trusted inputs only.
+
+```sh
+python -m benchmarks.historical --validate --token-budgets 500 1000 2000 --k 5 --output benchmarks/historical_results.json
+python -m benchmarks.historical --patches patches.json --output attempts.json
+```
+
+The local run covered three dispatch defects from **one** CodeGraphVerifier
+commit pair. Each test failed on `8200dab` and passed on `0080a5f`. We used
+reconstructed descriptions, no LLM and four characters per estimated token,
+including headers and separators. The table shows mean reference-symbol recall at five.
+
+| Estimated token cap | `text_grep` | `lexical_only` | `graph_hybrid` |
+| ---: | ---: | ---: | ---: |
+| 500 | 0.0% | 22.2% | 22.2% |
+| 1000 | 0.0% | 33.3% | 33.3% |
+| 2000 | 0.0% | 44.4% | 33.3% |
+
+All three tests first appeared in the fix, so test selection recall was 0%
+for every method. A separate replay of the known analyzer patch passed the
+diamond regression and all 34 original tests. Measuring agent repair rates
+still requires paired model runs on independent bugs. See the
+[historical protocol, timings and misses](benchmarks/README.md#historical-bugs).
 
 ## Research plan
 
@@ -327,7 +354,8 @@ full suite. The [benchmark protocol](benchmarks/README.md) defines the compariso
 - [x] Verify selected tests in a temporary checkout with a subprocess timeout.
 - [x] Locate graph entry points from natural-language issues with BM25+ and TF-IDF.
 - [x] Benchmark synthetic retrieval under fixed character budgets.
-- [ ] Benchmark retrieval and repair on historical bugs under a fixed token budget.
+- [x] Benchmark historical retrieval under fixed budgets and verify supplied patches.
+- [ ] Measure paired agent repair rates on an external historical bug corpus.
 - [x] Add incremental indexing and improve dispatch resolution.
 
 ## Contributing

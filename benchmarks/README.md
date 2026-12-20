@@ -57,7 +57,144 @@ cases and reports `ceil(avg_chars / 4)` as an approximate token count.
 The [published run](../README.md#fixed-budget-benchmark) used Python 3.12.16,
 NetworkX 3.7, rank-bm25 0.2.2, scikit-learn 1.10.0 and NumPy 2.5.5.
 
-## Planned historical repair experiment
+## Historical bugs
+
+The runner reads local Git objects and needs no model, API or network. Install
+the dependencies once in a Python 3.12 environment. The constraints capture
+the Windows environment used for the published run.
+
+```sh
+python -m pip install -c benchmarks/historical-constraints.txt -e ".[test]"
+python -m benchmarks.historical
+python -m benchmarks.historical --manifest benchmarks/historical_cases.json --validate --token-budgets 500 1000 2000 --k 5 --output benchmarks/historical_results.json
+python -m pytest -v tests/test_historical_benchmark.py
+```
+
+By default the command only retrieves code. Use `--validate` to replay every
+declared test individually on the parent with the test overlay and on the fix.
+The runner requires a failing test followed by a pass. A collection error,
+timeout or skipped fix cannot establish a regression. Both validation and patch
+evaluation run trusted code through `verify_patch_in_sandbox` in disposable
+copies. The subprocess can access the host filesystem and network. Set
+`CGV_TEST_TIMEOUT` in seconds per invocation (default 60).
+
+### Manifest and isolation
+
+[historical_cases.json](historical_cases.json) is a JSON array with a unique
+`task_id` per entry. Use a local `repo_path` relative to the manifest or an
+absolute path. Clone other repositories separately and make both commits
+available locally. Supply full Git object IDs for `parent_commit` and its direct
+child `fix_commit`, an `issue_description`, fully qualified parent definitions in
+`reference_symbols` and relative pytest node IDs in `regression_tests`.
+Pin the target project's test dependencies in the active environment.
+
+The runner exports tracked parent blobs into a temporary directory without
+`.git`, working tree edits or untracked files. It rejects symlinks and
+submodules. It compares Git tree entries to exclude every new or changed
+regression file, including its previous contents. Only unchanged tests can
+contribute to `searchable_tests`. The fix contents and test overlay are exported
+separately after all retrieval queries for that task.
+
+Use the optional `seed_hint` only for a symbol named in the issue or traceback.
+The runner appends a resolved hint to the same query for all methods. It records
+`missing` or `unknown` otherwise and uses the description alone. Reference symbols,
+test names and proposed patches never enter ranking. Keep the report private
+when generating patches. It contains labels, absolute paths and validation
+logs. Give the agent only the query and its budgeted `code_slice`.
+
+### Scoring and local results
+
+Each task uses the three strategies above. One estimated token buys four
+Unicode characters including headers and separators. The report charges
+`ceil(chars / 4)` for the resulting slice. The first k complete, unique
+non-test definitions in slice order form `top_k`. Within a chunk the order is
+the AST declaration order. A selected test function covers its parametrized
+cases. Both recalls divide by the complete reference set, including hidden
+tests. The CLI prints per-repository and aggregate task means, then lists
+misses. JSON retains every slice, prediction and missing label.
+
+The local Python 3.12.16 run used three reconstructed reports from one
+CodeGraphVerifier commit pair, `8200dab` to `0080a5f`. All three tests failed
+on the parent and passed on the fix. No LLM ran. Since there was one repository,
+its means equal the aggregate over all 27 slices. Mean cold time to construct
+the shared graph and lexical index was **99.8 ms** per task, excluding Git
+export. Warm times cover ranking and rendering on that index, excluding scoring
+and test execution. Timings vary with hardware and load.
+
+| Token cap | Method | Recall@5 | Test recall | Mean warm query | Mean estimated tokens |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 500 | `text_grep` | 0.0% | 0.0% | 10.4 ms | 500.0 |
+| 500 | `lexical_only` | 22.2% | 0.0% | 1.3 ms | 500.0 |
+| 500 | `graph_hybrid` | 22.2% | 0.0% | 3.8 ms | 500.0 |
+| 1000 | `text_grep` | 0.0% | 0.0% | 10.3 ms | 1000.0 |
+| 1000 | `lexical_only` | 33.3% | 0.0% | 1.3 ms | 1000.0 |
+| 1000 | `graph_hybrid` | 33.3% | 0.0% | 3.4 ms | 1000.0 |
+| 2000 | `text_grep` | 0.0% | 0.0% | 10.3 ms | 2000.0 |
+| 2000 | `lexical_only` | 44.4% | 0.0% | 1.5 ms | 1769.7 |
+| 2000 | `graph_hybrid` | 33.3% | 0.0% | 3.6 ms | 1999.0 |
+
+All three tests were introduced in the fix, so this sample cannot distinguish
+test selectors. The fixture in pytest also includes a searchable failing test.
+Manual review of the historical misses found three patterns.
+
+- `cgv-diamond` provided the only seed hint. Both symbol rankers missed
+  `Resolver.resolve` at 500 tokens and found all three labels at 1000.
+- `cgv-parameters` missed both labels throughout. At 2000 tokens the two
+  symbol rankers returned parameter extraction helpers ahead of name resolution.
+- `cgv-fields` accounted for the difference at 2000 tokens. Only lexical search
+  placed `Resolver.resolve` fifth. Neither ranker found the two assignment helpers.
+
+### Evaluating supplied patches
+
+```sh
+python -m benchmarks.historical --patches patches.json --token-budgets 2000 --output attempts.json
+```
+
+Key the JSON by task ID and method. The example shows the record layout.
+Replace the placeholder with a unified diff against the parent.
+
+```json
+{
+  "cgv-diamond": {
+    "graph_hybrid": [
+      {"patch": "<unified diff>", "token_budget": 2000, "seed": 7,
+       "input_tokens": 2120, "generation_sec": 4.2}
+    ]
+  }
+}
+```
+
+A method accepts a list, one record or a diff string. The default seed is 0.
+Omitting `token_budget` replays the same patch at every requested budget.
+For paired comparisons supply a separate record per budget and seed for each
+method. Only seeds shared by all three methods for that task and budget count
+toward `paired_repair_rate`. It averages binary successes over shared seeds
+within each task, then across covered tasks. Check `paired_tasks` for coverage.
+Raw `patch_pass_rate` includes unpaired attempts. Missing measurements are null.
+
+The runner validates tasks with proposals, measures the original suite baseline
+and applies each Python implementation diff to a fresh parent. It runs the
+entire original suite before overlaying the declared test files from the fix
+and running just the regression targets. This preserves existing coverage when
+a test file changes. New failures are identified by JUnit class and test name
+relative to the baseline. An incomplete suite leaves the regression count null.
+
+- `passed` requires both checks to pass. An empty original suite is accepted
+  only if the baseline was also empty.
+- `failed` records a failed check, including failures outside the target tests.
+- `timeout` records either suite exceeding its deadline.
+- `unparseable` covers inapplicable or unsupported diffs and Python compile errors.
+
+`total_sec` includes warm retrieval, patch evaluation and generation time when
+provided. Report generator input tokens separately in `input_tokens`. Without
+generator telemetry only the estimated source token count is available.
+
+As a separate positive control we replayed the known `src/analyzer` diff on
+`cgv-diamond`. The hidden regression and all 34 original tests passed with zero
+new failures. This unpaired control verifies the harness. Agent repair rates
+remain unmeasured.
+
+## Protocol for an external agent experiment
 
 1. Select bug reports with a reproducible failure and a known fixing commit.
    Pin the repository, parent revision, Python version and dependencies.

@@ -35,6 +35,7 @@ class TestReport(TypedDict):
     status: Literal["passed", "failed", "timeout"]
     passed: int
     failed: int
+    failed_tests: list[str]
     errors: int
     skipped: int
     duration_seconds: float
@@ -176,9 +177,12 @@ def run_tests(root: Path, targets: list[str] | None = None) -> TestReport:
             log = output.read().decode("utf-8", errors="replace")
 
         passed = failed = errors = skipped = 0
+        failed_tests = []
         if not timed_out:
             try:
                 for case in ET.parse(report).iter("testcase"):
+                    if case.find("error") is not None or case.find("failure") is not None:
+                        failed_tests.append(f"{case.get('classname')}::{case.get('name')}")
                     if case.find("error") is not None:
                         errors += 1
                     elif case.find("failure") is not None:
@@ -197,6 +201,7 @@ def run_tests(root: Path, targets: list[str] | None = None) -> TestReport:
             status="timeout" if timed_out else "passed" if success else "failed",
             passed=passed,
             failed=failed,
+            failed_tests=sorted(set(failed_tests)),
             errors=errors,
             skipped=skipped,
             duration_seconds=round(time.monotonic() - start, 3),
