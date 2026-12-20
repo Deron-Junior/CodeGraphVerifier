@@ -216,3 +216,110 @@ remain unmeasured.
 Report per-repository and aggregate results. Review misses manually because
 alternative correct fixes can touch different symbols. Separate cold indexing
 time from subsequent queries.
+
+## Paired agent runner
+
+The local checks used a mock and a scripted process on a temporary two-commit
+Git repository. The CLI fixture returned a correct diff, a patch that broke
+an existing test and a malformed diff for three different seeds. Each method
+received all three seeds. These checks exercise the pipeline. **No live LLM
+or independent bug corpus has been evaluated.**
+
+### Prepare a run
+
+1. Copy [external_cases.example.json](external_cases.example.json) to
+   `benchmarks/external_cases.json`. The two entries are fictional examples.
+   Replace the paths, repeated-digit hashes and labels with real cases.
+   Use local clones with both revisions available. Pin the interpreter, test
+   dependencies, adapter version, model revision and decoding settings.
+2. Set `test_origin` per task. Use `existing` for failing tests already defined
+   on the parent and `added_in_fix` for new ones. Split mixed sets into separate
+   tasks. The runner checks the declared origin and infers it for legacy tasks.
+   For changed files it checks parent definitions by class and function name
+   without adding those files to the index. A changed file remains hidden even
+   when it contains an existing regression. Such a test must also fail before
+   the overlay. Prefer unchanged test files when measuring test selection.
+3. Check the trusted repositories with `--validate` before spending model calls.
+   Use an absolute adapter path because each command starts in an empty
+   temporary directory. On Windows, for example, use
+   `--agent-cmd "python C:/models/adapter.py"`.
+
+```sh
+python -m pytest -v tests/test_agent_eval.py
+python -m benchmarks.historical --manifest benchmarks/external_cases.json --validate
+python -m benchmarks.agent_eval --manifest benchmarks/external_cases.json --agent-cmd "python /absolute/path/adapter.py" --model pinned-model-id --token-budgets 500 1000 2000 --seeds 7 8 9 --timeout 120 --output benchmarks/agent_results.json
+```
+
+For an offline smoke test on the bundled history use the following command.
+It still executes trusted pytest suites. The default mock tries a simple
+integer rounding change in visible source and returns an empty patch when
+it finds no match. In the local run below all nine attempts on the three
+dispatch bugs were `unparseable` because the mock found no rounding change.
+All tests were added in the fix, so existing-test recall was null.
+
+```sh
+python -m benchmarks.agent_eval --mock --token-budgets 500 --seeds 7 --output benchmarks/agent_results.json
+```
+
+### Adapter contract
+
+The runner launches one process per task, budget, method and seed, with no
+shell and a minimal environment. Read one UTF-8 JSON object from stdin and
+write one JSON object to stdout. Only the values of `query` and `code_slice`
+carry task data. The example abbreviates the fixed system instruction.
+
+```json
+{
+  "model": "pinned-model-id",
+  "seed": 7,
+  "system_prompt": "Repair the reported Python bug using only the supplied source. ...",
+  "query": "A partial weight unit is dropped.",
+  "code_slice": "# rates.py:1  rates.units\ndef units(g):\n    return g // 1000"
+}
+```
+
+Use the supplied model, seed and system prompt unchanged. Pass only the query
+and slice as user content. Disable tools, repository access and conversation
+history in the adapter. Keep sampling parameters fixed. The generator runs
+before the fix and overlay are exported for the task. It receives no strategy
+name, task ID, paths from the report, reference lists, test targets or logs.
+Source identifiers and unchanged tests may naturally occur in parent code.
+Review issue descriptions and hints for accidental spoilers.
+
+The response requires a `patch` string. Optional provider telemetry uses
+non-negative counts and seconds. Missing telemetry stays null.
+
+```json
+{
+  "patch": "--- a/rates.py\n+++ b/rates.py\n@@ -1,2 +1,2 @@\n def units(g):\n-    return g // 1000\n+    return (g + 999) // 1000\n",
+  "input_tokens": 84,
+  "output_tokens": 39,
+  "generation_sec": 0.8
+}
+```
+
+`--timeout` limits each command. `CGV_TEST_TIMEOUT` sets the separate pytest
+deadline for every method. A timeout, invalid response or nonzero agent exit
+counts as an unsuccessful attempt for its seed. A valid response goes directly
+to the historical patch evaluator. The JSON retains the diff, test outcomes,
+generation failures and token counts. Keep it private. Temporary directories
+and reduced environments do not prevent trusted programs from accessing the
+host or network. The runner cannot enforce model settings inside an adapter.
+
+### Reading the report
+
+- `by_repository` and `summary` group by budget and method. The paired seed
+  intersection and equal task weighting follow the supplied-patch protocol
+  above. Compare `paired_tasks` with `tasks` and check `paired_attempts`.
+  The raw `patch_pass_rate` also counts unmatched attempts.
+- In agent summaries, `test_selection_recall` averages **existing** tasks only.
+  It is null if `existing_tasks` is zero. Report `added_in_fix_tasks` separately.
+  Per-attempt detail remains under `results[].attempts`. Review `misses` for
+  retrieval errors independently of patch success.
+- `regressions`, `input_tokens`, `output_tokens`, `generation_sec` and `total_sec`
+  are means over available attempts with corresponding `_count` fields.
+  `generation_sec` measures wall time including startup. Adapter-reported time
+  is stored separately as `reported_generation_sec`. Total time includes warm
+  retrieval, generation and evaluation. Shared cold indexing, baseline tests
+  and task validation are outside the per-attempt timer. The source cap uses
+  the same four-character approximation as the historical benchmark.

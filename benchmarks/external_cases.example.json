@@ -1,0 +1,31 @@
+[
+  {
+    "task_id": "billing-started-units",
+    "repo_path": "../../billing",
+    "parent_commit": "1111111111111111111111111111111111111111",
+    "fix_commit": "2222222222222222222222222222222222222222",
+    "issue_description": "A bill for a partial weight unit drops the last unit from the total.",
+    "reference_symbols": [
+      "billing.rates.billable_units"
+    ],
+    "regression_tests": [
+      "tests/test_rates.py::test_partial_unit"
+    ],
+    "test_origin": "existing"
+  },
+  {
+    "task_id": "calendar-expiry",
+    "repo_path": "../../calendar-service",
+    "parent_commit": "3333333333333333333333333333333333333333",
+    "fix_commit": "4444444444444444444444444444444444444444",
+    "issue_description": "A reservation remains active at the exclusive expiry boundary.",
+    "seed_hint": "calendar_service.reservations.is_active",
+    "reference_symbols": [
+      "calendar_service.reservations.is_active"
+    ],
+    "regression_tests": [
+      "tests/test_expiration.py::test_end_is_exclusive"
+    ],
+    "test_origin": "added_in_fix"
+  }
+]

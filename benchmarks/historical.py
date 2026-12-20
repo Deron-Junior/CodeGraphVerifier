@@ -1,17 +1,19 @@
 """Offline, paired retrieval and optional patch evaluation on pinned Git revisions."""
 
 import argparse
+import ast
 import json
 import os
 import platform
 import shutil
+from collections.abc import Callable
 from importlib.metadata import version
 from math import ceil
 from pathlib import Path
 from statistics import fmean
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
@@ -37,6 +39,7 @@ class Task(BaseModel):
     reference_symbols: list[str] = Field(min_length=1)
     regression_tests: list[str] = Field(min_length=1)
     seed_hint: str | None = None
+    test_origin: Literal["existing", "added_in_fix"] | None = None
 
     @field_validator("regression_tests")
     @classmethod
@@ -60,6 +63,15 @@ class Proposal(BaseModel):
     seed: int = 0
     input_tokens: int | None = Field(default=None, ge=0)
     generation_sec: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+class GeneratedProposal(Proposal):
+    output_tokens: int | None = Field(default=None, ge=0)
+    reported_generation_sec: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    generation_failure: Literal["timeout", "unparseable", "failed"] | None = None
+
+
+type Generate = Callable[[str, str], list[GeneratedProposal]]
 
 
 def load_tasks(path: Path) -> list[Task]:
@@ -161,7 +173,43 @@ def _validate(task: Task, parent: Path, fix: Path, hidden: Path) -> list[dict]:
     return outcomes
 
 
-def _run_task(task, budgets, k, proposals, validate, work):
+def _test_origin(task: Task, original: dict, hidden: set[str]) -> str:
+    """Check individual test names in changed parent files without indexing those files."""
+    definitions = {}
+    origins = set()
+    for target in task.regression_tests:
+        path, *parts = target.split("[", 1)[0].split("::")
+        exists = path in original
+        if exists and path in hidden:
+            if path not in definitions:
+                blob = git(task.repo_path, "cat-file", "blob", original[path][1])
+                definitions[path] = ast.parse(blob, filename=path)
+            scope = definitions[path]
+            for name in parts:
+                scope = next(
+                    (
+                        node
+                        for node in scope.body
+                        if isinstance(
+                            node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+                        )
+                        and node.name == name
+                    ),
+                    None,
+                )
+                if scope is None:
+                    exists = False
+                    break
+        origins.add("existing" if exists else "added_in_fix")
+    if len(origins) != 1:
+        raise ValueError(f"{task.task_id}: split existing and added tests into separate tasks")
+    origin = origins.pop()
+    if task.test_origin and task.test_origin != origin:
+        raise ValueError(f"{task.task_id}: test_origin conflicts with parent definitions")
+    return origin
+
+
+def _run_task(task, budgets, k, proposals, validate, work, generate: Generate | None):
     repo = task.repo_path
     parents = git(repo, "rev-list", "--parents", "-1", task.fix_commit).decode().split()[1:]
     if task.parent_commit not in parents:
@@ -173,6 +221,9 @@ def _run_task(task, budgets, k, proposals, validate, work):
         raise ValueError(f"Missing regression files: {tests - fixed.keys()}")
     # Compare object IDs only. Omit even the parent versions of changed test files.
     hidden = {path for path in tests if original.get(path) != fixed[path]}
+    origin = None
+    if generate is not None or task.test_origin:
+        origin = _test_origin(task, original, hidden)
     corpus = work / "retrieval" / repo.name
     export(repo, {p: blob for p, blob in original.items() if p not in hidden}, corpus)
     start = perf_counter()
@@ -224,6 +275,15 @@ def _run_task(task, budgets, k, proposals, validate, work):
                 }
             )
 
+    if generate is not None:
+        info["test_origin"] = origin
+        # Never pass the task, row, labels, paths or strategy to the generator.
+        proposals = {}
+        for row in rows:
+            row["test_origin"] = origin
+            key = (task.task_id, row["method"], row["token_budget"])
+            proposals[key] = generate(query, row["code_slice"])
+
     # Only the evaluation phase materializes fix blobs, outside the retrieval directory.
     evaluate = any(key[0] == task.task_id for key in proposals)
     if validate or evaluate:
@@ -233,6 +293,14 @@ def _run_task(task, budgets, k, proposals, validate, work):
         export(repo, original, parent)
         export(repo, fixed, fix)
         export(repo, {path: fixed[path] for path in tests}, overlay)
+        if origin == "existing" and hidden:
+            for target in task.regression_tests:
+                if target.split("::")[0] in hidden:
+                    before = verify(parent, [target])
+                    if before["exit_code"] != 1 or not before["failed"] or before["errors"]:
+                        raise ValueError(
+                            f"Existing test must also fail without overlay: {target}"
+                        )
         info["validation"] = _validate(task, parent, fix, overlay)
         if evaluate:
             baseline = verify(parent)
@@ -242,20 +310,23 @@ def _run_task(task, budgets, k, proposals, validate, work):
             for row in rows:
                 key = (task.task_id, row["method"], row["token_budget"])
                 for proposal in proposals.get(key, []):
-                    attempt = evaluate_patch(
-                        parent, overlay, task.regression_tests, proposal.patch, baseline
-                    )
+                    if isinstance(proposal, GeneratedProposal) and proposal.generation_failure:
+                        attempt = {
+                            "status": proposal.generation_failure,
+                            "evaluation_sec": 0.0,
+                            "regressions": None,
+                            "new_failures": None,
+                            "full_suite": None,
+                            "regression_suite": None,
+                        }
+                    else:
+                        attempt = evaluate_patch(
+                            parent, overlay, task.regression_tests, proposal.patch, baseline
+                        )
+                    if isinstance(proposal, GeneratedProposal):
+                        attempt.update(proposal.model_dump(exclude={"token_budget"}))
                     attempt.update(
                         seed=proposal.seed,
-                        paired=all(
-                            any(
-                                p.seed == proposal.seed
-                                for p in proposals.get(
-                                    (task.task_id, method, row["token_budget"]), []
-                                )
-                            )
-                            for method in METHODS
-                        ),
                         input_tokens=proposal.input_tokens,
                         approx_context_tokens=row["approx_tokens"],
                         generation_sec=proposal.generation_sec,
@@ -264,7 +335,35 @@ def _run_task(task, budgets, k, proposals, validate, work):
                         + (proposal.generation_sec or 0),
                     )
                     row["attempts"].append(attempt)
+            mark_paired(rows)
     return info, rows
+
+
+def mark_paired(rows: list[dict]) -> None:
+    """Intersect seed IDs independently for each task and budget."""
+    seeds = {}
+    for row in rows:
+        key = row["task_id"], row["token_budget"]
+        group = seeds.setdefault(key, {method: set() for method in METHODS})
+        group[row["method"]].update(a["seed"] for a in row["attempts"])
+    for row in rows:
+        common = set.intersection(*seeds[row["task_id"], row["token_budget"]].values())
+        for attempt in row["attempts"]:
+            attempt["paired"] = attempt["seed"] in common
+
+
+def _agent_metrics(rows: list[dict], attempts: list[dict]) -> dict:
+    existing = [r["test_selection_recall"] for r in rows if r["test_origin"] == "existing"]
+    result = {
+        "existing_tasks": len(existing),
+        "added_in_fix_tasks": len(rows) - len(existing),
+        "test_selection_recall": fmean(existing) if existing else None,
+    }
+    for name in ("regressions", "input_tokens", "output_tokens", "generation_sec", "total_sec"):
+        values = [a[name] for a in attempts if a.get(name) is not None]
+        result[name] = fmean(values) if values else None
+        result[f"{name}_count"] = len(values)
+    return result
 
 
 def _summary(rows: list[dict], repo: str | None) -> list[dict]:
@@ -305,6 +404,7 @@ def _summary(rows: list[dict], repo: str | None) -> list[dict]:
                 "patch_pass_rate": fmean(a["status"] == "passed" for a in attempts)
                 if attempts
                 else None,
+                **(_agent_metrics(group, attempts) if "test_origin" in group[0] else {}),
             }
         )
     return summary
@@ -317,7 +417,10 @@ def run_historical(
     *,
     patches: Path | None = None,
     validate: bool = False,
+    generate: Generate | None = None,
 ) -> dict:
+    if patches is not None and generate is not None:
+        raise ValueError("Choose supplied patches or a generator")
     budgets = tuple(dict.fromkeys(token_budgets))
     if not budgets or min(budgets) <= 0 or k <= 0:
         raise ValueError("Token budgets and k must be positive")
@@ -326,7 +429,9 @@ def run_historical(
     details, rows, misses = [], [], []
     for task in tasks:
         with TemporaryDirectory(prefix="cgv-history-") as tmp:
-            info, results = _run_task(task, budgets, k, proposals, validate, Path(tmp))
+            info, results = _run_task(
+                task, budgets, k, proposals, validate, Path(tmp), generate
+            )
         details.append(info)
         rows.extend(results)
         for row in results:

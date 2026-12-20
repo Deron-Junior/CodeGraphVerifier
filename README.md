@@ -338,6 +338,28 @@ diamond regression and all 34 original tests. Measuring agent repair rates
 still requires paired model runs on independent bugs. See the
 [historical protocol, timings and misses](benchmarks/README.md#historical-bugs).
 
+## Paired agent evaluation
+
+The [agent runner](benchmarks/agent_eval.py) generates and checks one patch
+per task, budget, retrieval method and seed. Each command receives the same
+model settings and system prompt. The only task inputs are the issue query
+and a bounded source slice from the parent revision.
+
+Run the offline checks first. For an external experiment, copy the
+[manifest template](benchmarks/external_cases.example.json) to
+`benchmarks/external_cases.json`, replace its placeholders with pinned local
+repositories and use a trusted adapter that follows the
+[JSON contract](benchmarks/README.md#paired-agent-runner).
+
+```sh
+python -m pytest -v tests/test_agent_eval.py
+python -m benchmarks.agent_eval --manifest benchmarks/external_cases.json --agent-cmd "python /absolute/path/adapter.py" --model pinned-model-id --token-budgets 500 1000 2000 --seeds 7 8 9 --timeout 120 --output benchmarks/agent_results.json
+```
+
+Local checks exercised an offline mock and a scripted CLI, including valid,
+regressive and malformed patches. No external model or independent corpus
+was used. The external repair rate remains unmeasured.
+
 ## Research plan
 
 Can a graph help an agent repair more bugs within the same context budget?
@@ -355,6 +377,7 @@ full suite. The [benchmark protocol](benchmarks/README.md) defines the compariso
 - [x] Locate graph entry points from natural-language issues with BM25+ and TF-IDF.
 - [x] Benchmark synthetic retrieval under fixed character budgets.
 - [x] Benchmark historical retrieval under fixed budgets and verify supplied patches.
+- [x] Run paired patch generation and evaluation with offline and command adapters.
 - [ ] Measure paired agent repair rates on an external historical bug corpus.
 - [x] Add incremental indexing and improve dispatch resolution.
 
