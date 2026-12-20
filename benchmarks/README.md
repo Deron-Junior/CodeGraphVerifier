@@ -269,7 +269,7 @@ or independent bug corpus has been evaluated.**
    `--agent-cmd "python C:/models/adapter.py"`.
 
 ```sh
-python -m pytest -v tests/test_agent_eval.py
+python -m pytest -v tests/test_agent_eval.py tests/test_openai_adapter.py
 python -m benchmarks.historical --manifest benchmarks/external_cases.json --validate
 python -m benchmarks.agent_eval --manifest benchmarks/external_cases.json --agent-cmd "python /absolute/path/adapter.py" --model pinned-model-id --token-budgets 500 1000 2000 --seeds 7 8 9 --timeout 120 --output benchmarks/agent_results.json
 ```
@@ -284,6 +284,64 @@ All tests were added in the fix, so existing-test recall was null.
 ```sh
 python -m benchmarks.agent_eval --mock --token-budgets 500 --seeds 7 --output benchmarks/agent_results.json
 ```
+
+### OpenAI-compatible adapter
+
+[openai_adapter.py](openai_adapter.py) runs on the Python standard library.
+The runner starts each adapter in an empty directory, so the commands below
+resolve its absolute path from the checkout root. Use your prepared external
+manifest and replace the example URLs and model IDs. See the
+[PowerShell commands](../README.md#openai-compatible-endpoints) for Windows.
+
+For a local server with a Chat Completions endpoint, such as Ollama, vLLM
+or LM Studio, forward only the API root. Include the version prefix required
+by the server. An API key in the parent environment stays out of this run.
+
+```sh
+export CGV_OPENAI_BASE_URL=http://127.0.0.1:11434/v1
+python -m benchmarks.agent_eval --manifest benchmarks/external_cases.json \
+  --agent-cmd "python -I \"$PWD/benchmarks/openai_adapter.py\" --timeout 90" \
+  --pass-env CGV_OPENAI_BASE_URL --model local-model-id \
+  --token-budgets 500 1000 2000 --seeds 7 8 9 --timeout 120 \
+  --output benchmarks/agent_results.json
+```
+
+For a remote provider, load `CGV_OPENAI_API_KEY` into the environment from a
+secret store. Select an HTTPS endpoint approved to receive the issue query
+and code slices. Each task below sends 27 requests across three strategies,
+three budgets and three seeds. Provider charges may apply.
+
+```sh
+export CGV_OPENAI_BASE_URL=https://api.example.org/v1
+python -m benchmarks.agent_eval --manifest benchmarks/external_cases.json \
+  --agent-cmd "python -I \"$PWD/benchmarks/openai_adapter.py\" --timeout 90" \
+  --pass-env CGV_OPENAI_BASE_URL CGV_OPENAI_API_KEY --model remote-model-id \
+  --token-budgets 500 1000 2000 --seeds 7 8 9 --timeout 120 \
+  --output benchmarks/agent_results.json
+```
+
+- `--pass-env` takes variable names only. It adds those present in the host
+  environment to the trusted command's minimal environment. It leaves the
+  pytest sandbox unchanged. Keep secret values out of the command and JSON.
+- The adapter appends `/chat/completions` to `CGV_OPENAI_BASE_URL`. Its
+  `--base-url` option overrides that variable. It uses Bearer authentication
+  only when a key is available and refuses redirects. The adapter's HTTP
+  timeout defaults to 60 seconds. Give the outer runner enough time to start
+  the process and receive its response.
+- Select a model that accepts `temperature=0` and `seed`. The two messages
+  contain the exact system prompt and the query joined to the slice with one
+  blank line. The adapter reads the first completion as text and accepts
+  plain unified diffs or Markdown blocks with an optional `diff` label.
+- `usage.prompt_tokens` and `usage.completion_tokens` populate the input and
+  output counts. Missing counts remain null. The adapter measures the HTTP
+  exchange in `generation_sec`, saved by the runner as `reported_generation_sec`.
+  An HTTP error, timeout or malformed JSON causes a nonzero exit with no
+  stdout. A text reply without a patch keeps the usage and produces an empty
+  diff for the evaluator to classify as `unparseable`.
+
+The loopback integration test sent all three methods through the adapter to
+a fixture that returned a known fix and fixed usage values. It verified the
+paired results and token accounting. A live external model run remains open.
 
 ### Adapter contract
 

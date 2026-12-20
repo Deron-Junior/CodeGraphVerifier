@@ -353,20 +353,42 @@ per task, budget, retrieval method and seed. Each command receives the same
 model settings and system prompt. The only task inputs are the issue query
 and a bounded source slice from the parent revision.
 
-Run the offline checks first. For an external experiment, copy the
+For an external experiment, copy the
 [manifest template](benchmarks/external_cases.example.json) to
 `benchmarks/external_cases.json`, replace its placeholders with pinned local
-repositories and use a trusted adapter that follows the
-[JSON contract](benchmarks/README.md#paired-agent-runner).
+repositories and validate the failures first.
 
 ```sh
-python -m pytest -v tests/test_agent_eval.py
-python -m benchmarks.agent_eval --manifest benchmarks/external_cases.json --agent-cmd "python /absolute/path/adapter.py" --model pinned-model-id --token-budgets 500 1000 2000 --seeds 7 8 9 --timeout 120 --output benchmarks/agent_results.json
+python -m pytest -v tests/test_agent_eval.py tests/test_openai_adapter.py
+python -m benchmarks.historical --manifest benchmarks/external_cases.json --validate
 ```
 
-Local checks exercised an offline mock and a scripted CLI, including valid,
-regressive and malformed patches. No external model or independent corpus
-was used. The external repair rate remains unmeasured.
+### OpenAI-compatible endpoints
+
+The [bundled adapter](benchmarks/openai_adapter.py) uses the Python standard
+library. Run these PowerShell examples from the repository root with your
+environment active. Substitute the endpoint and model IDs you serve.
+For a local server such as Ollama, vLLM or LM Studio, forward just the URL.
+
+```powershell
+$adapter = 'python -I "{0}" --timeout 90' -f (Resolve-Path .\benchmarks\openai_adapter.py).Path
+$env:CGV_OPENAI_BASE_URL = 'http://127.0.0.1:11434/v1'
+python -m benchmarks.agent_eval --manifest benchmarks/external_cases.json --agent-cmd $adapter --pass-env CGV_OPENAI_BASE_URL --model local-model-id --token-budgets 500 1000 2000 --seeds 7 8 9 --timeout 120 --output benchmarks/agent_results.json
+```
+
+For a remote API, supply `CGV_OPENAI_API_KEY` through your environment and
+use a trusted HTTPS endpoint. The provider receives the issue query and
+parent source slices. Keep the key out of command arguments and manifests.
+
+```powershell
+$adapter = 'python -I "{0}" --timeout 90' -f (Resolve-Path .\benchmarks\openai_adapter.py).Path
+$env:CGV_OPENAI_BASE_URL = 'https://api.example.org/v1'
+python -m benchmarks.agent_eval --manifest benchmarks/external_cases.json --agent-cmd $adapter --pass-env CGV_OPENAI_BASE_URL CGV_OPENAI_API_KEY --model remote-model-id --token-budgets 500 1000 2000 --seeds 7 8 9 --timeout 120 --output benchmarks/agent_results.json
+```
+
+Local checks exercised an offline mock, a scripted CLI and the adapter against
+a loopback HTTP server. The external repair rate remains unmeasured. See
+[shell examples and adapter details](benchmarks/README.md#openai-compatible-adapter).
 
 ## Research plan
 
@@ -386,8 +408,9 @@ full suite. The [benchmark protocol](benchmarks/README.md) defines the compariso
 - [x] Benchmark synthetic retrieval under fixed character budgets.
 - [x] Benchmark historical retrieval under fixed budgets and verify supplied patches.
 - [x] Run paired patch generation and evaluation with offline and command adapters.
-- [ ] Measure paired agent repair rates on an external historical bug corpus.
 - [x] Add incremental indexing and improve dispatch resolution.
+- [x] Connect the paired runner to an OpenAI-compatible Chat Completions endpoint.
+- [ ] Measure paired agent repair rates on an external historical bug corpus.
 
 ## Contributing
 

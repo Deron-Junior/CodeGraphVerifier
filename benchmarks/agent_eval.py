@@ -53,10 +53,18 @@ class PatchGenerator(Protocol):
 class CommandGenerator:
     """Run a trusted JSON adapter in an empty directory, without a shell."""
 
-    def __init__(self, command: str):
+    def __init__(self, command: str, *, pass_env: tuple[str, ...] = ()):
         if not command.strip():
             raise ValueError("Provide a non-empty agent command")
+        if any(not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name) for name in pass_env):
+            raise ValueError("Expected environment variable names without values")
         self.command = command if os.name == "nt" else shlex.split(command)
+        self.pass_env = pass_env
+
+    def _agent_environment(self, directory: str) -> dict[str, str]:
+        env = _environment(Path(directory))
+        env.update({name: os.environ[name] for name in self.pass_env if name in os.environ})
+        return env
 
     def generate(self, request: Request, *, timeout: float) -> Response:
         data = (json.dumps(asdict(request), ensure_ascii=False) + "\n").encode()
@@ -65,7 +73,7 @@ class CommandGenerator:
             subprocess.Popen(
                 self.command,
                 cwd=directory,
-                env=_environment(Path(directory)),
+                env=self._agent_environment(directory),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -183,12 +191,25 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--agent-cmd", help="Trusted command reading one JSON request on stdin")
     mode.add_argument("--mock", action="store_true", help="Use the offline fixture (default)")
+    parser.add_argument(
+        "--pass-env",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="NAME",
+        help="Forward only these additional environment variables to the agent command",
+    )
     parser.add_argument("--model", default="local")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.pass_env and args.agent_cmd is None:
+        parser.error("--pass-env requires --agent-cmd")
+    generator = None
+    if args.agent_cmd is not None:
+        generator = CommandGenerator(args.agent_cmd, pass_env=tuple(args.pass_env))
     report = run_agent_eval(
         args.manifest,
-        generator=CommandGenerator(args.agent_cmd) if args.agent_cmd is not None else None,
+        generator=generator,
         model=args.model,
         token_budgets=tuple(args.token_budgets),
         seeds=tuple(args.seeds),
