@@ -103,14 +103,48 @@ assert len(result["code_slice"]) <= 4000
 Retrieval runs locally with `rank-bm25` and scikit-learn. It downloads no model
 weights and uses no embedding API. Queries need some vocabulary in common with
 the indexed documents. No overlap produces an empty result. Reuse a locator for
-multiple queries and rebuild it after editing the working tree.
+multiple queries and call `locator.refresh()` after editing the working tree.
+
+## Incremental indexing
+
+The Python API keeps an in-memory snapshot until you refresh it. A locator can
+share a graph. Refreshing the locator updates both, including uncommitted edits.
+
+```python
+from analyzer import DependencyGraph
+from retriever.issue_locator import HybridIssueLocator
+
+index = DependencyGraph.from_directory(".")
+locator = HybridIssueLocator(index)
+
+# After saving, adding, renaming or deleting Python files
+changed = locator.refresh()
+print(changed, locator.search("pytest timeout", top_k=2))
+```
+
+For graph-only callers, `index.refresh()` returns whether the graph needed a
+rebuild. Inspect `index.project.files` by relative `Path` for the module facts,
+nanosecond modification time, byte size and SHA-256 digest. Every refresh reads
+and hashes the Python files, catching even same-size edits with preserved
+timestamps. Only new paths and changed contents require AST parsing. A rename
+removes the old path and indexes the new one. Changes trigger repository-wide
+name resolution and edge reconstruction, including callers in unchanged files.
+BM25+ and TF-IDF are refitted only if symbol names or indexed terms change.
+
+Disk caching is opt-in. Pass `cache_dir` to `DependencyGraph.from_directory`
+or to `HybridIssueLocator` when constructing it from a path. For example,
+`DependencyGraph.from_directory(".", cache_dir=Path.home() / ".cgv_cache")`
+uses a directory outside the checkout after importing `Path` from `pathlib`.
+Use a private directory because the versioned JSON contains source-derived
+information such as docstrings and argument defaults. Reopening the same root
+rechecks file hashes before reusing parsed modules.
 
 ## Architecture
 
 | Layer | Responsibility |
 | --- | --- |
 | [AST parser](src/analyzer/ast_parser.py) | Index modules, relative and absolute imports, inheritance, nested definitions, async functions, parameters and call sites with source positions. |
-| [Name resolver](src/analyzer/_resolver.py) | Link local names, aliases, re-exports, simple instances, `self`, `cls` and zero-argument `super()` to project definitions. |
+| [Name resolver](src/analyzer/_resolver.py) | Resolve aliases, re-exports, typed receivers, factory results and inherited methods with C3 linearization. |
 | [Dependency graph](src/analyzer/dependency_graph.py) | Store typed edges in a NetworkX `MultiDiGraph` and run impact, cycle and test queries. |
 | [Retriever](src/retriever/context.py) | Rank source locations by distance. Prefer specific definitions over entire modules at equal distance. |
 | [Issue locator](src/retriever/issue_locator.py) | Rank entry points from a bug description and build a bounded slice of source code. |
@@ -137,10 +171,17 @@ Unknown names raise `KeyError`. Ambiguous suffixes raise `ValueError` with candi
 
 ### Limits of static analysis
 
-Dynamic imports, wildcard imports, monkey patches, callbacks and arbitrary factory
-return types can hide edges. Instance assignment tracking is local and does not
-model control flow. Multiple inheritance uses a base-order search without full
-Python method resolution order. Test discovery follows names and does not model
+The resolver follows simple class annotations on parameters, locals, fields
+and return values, including quoted names and import aliases. It can connect
+`factory().method()` and `self.service.method()` when the result type is known
+from a declaration or an assignment in `__init__`. For `self`, `cls` and
+zero-argument `super()`, C3 lookup starts from the class defining the method.
+Runtime subclass overrides can change that lookup.
+
+Unions, conflicting assignments, unknown factory results and incomplete or
+inconsistent base orders can leave calls unresolved. The analyser does not
+execute annotations, narrow types by control flow or model arbitrary descriptors,
+dynamic imports and monkey patches. Test discovery follows names and does not model
 pytest fixtures or collection hooks. Use the results to prioritise checks and run
 the full suite before merging. Enumerating all simple cycles can be expensive in
 densely connected repositories.
@@ -202,7 +243,9 @@ and restart Claude Desktop.
 
 Supply the absolute checkout path as `repo_path` on every call.
 The optional `CGV_REPO_ROOT` restricts which checkout paths the server accepts.
-Each request reads the current working tree, including uncommitted changes.
+The server keeps up to four recently used repository indexes in memory.
+Each analysis request refreshes its index against the current working tree,
+including uncommitted changes. The test verifier takes a fresh copy each time.
 
 | Tool | Additional arguments | Structured response |
 | --- | --- | --- |
@@ -285,7 +328,7 @@ full suite. The [benchmark protocol](benchmarks/README.md) defines the compariso
 - [x] Locate graph entry points from natural-language issues with BM25+ and TF-IDF.
 - [x] Benchmark synthetic retrieval under fixed character budgets.
 - [ ] Benchmark retrieval and repair on historical bugs under a fixed token budget.
-- [ ] Add incremental indexing and improve dispatch resolution.
+- [x] Add incremental indexing and improve dispatch resolution.
 
 ## Contributing
 

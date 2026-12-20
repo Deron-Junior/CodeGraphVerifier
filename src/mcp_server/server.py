@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +19,16 @@ mcp = FastMCP("CodeGraphVerifier")
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 
 
+@dataclass
+class _Workspace:
+    index: DependencyGraph
+    locator: HybridIssueLocator | None = None
+
+
+_workspaces: OrderedDict[Path, _Workspace] = OrderedDict()
+_MAX_WORKSPACES = 4
+
+
 def _repository(repo_path: str) -> Path:
     if not repo_path.strip():
         raise ValueError("Provide a repository directory")
@@ -30,6 +41,21 @@ def _repository(repo_path: str) -> Path:
     return root
 
 
+def _workspace(repo_path: str) -> _Workspace:
+    """Keep recent roots in memory. Validate the root and rescan before every query."""
+    root = _repository(repo_path)
+    if root in _workspaces:
+        workspace = _workspaces[root]
+        workspace.index.refresh()
+        _workspaces.move_to_end(root)
+    else:
+        workspace = _Workspace(DependencyGraph.from_directory(root))
+        _workspaces[root] = workspace
+        if len(_workspaces) > _MAX_WORKSPACES:
+            _workspaces.popitem(last=False)
+    return workspace
+
+
 @mcp.tool(annotations=READ_ONLY)
 def locate_bug_context(
     repo_path: str, issue_description: str, max_chars: int = 8000
@@ -38,14 +64,16 @@ def locate_bug_context(
 
     max_chars bounds the code_slice including its headers. Metadata is returned separately.
     """
-    locator = HybridIssueLocator(_repository(repo_path))
-    return locator.locate(issue_description, max_chars)
+    workspace = _workspace(repo_path)
+    if workspace.locator is None:
+        workspace.locator = HybridIssueLocator(workspace.index)
+    return workspace.locator.locate(issue_description, max_chars)
 
 
 @mcp.tool(annotations=READ_ONLY)
 def analyze_impact(repo_path: str, symbol_name: str, depth: int = 2) -> Impact:
     """Trace reverse dependencies. Nodes include distance, relative path and line range."""
-    index = DependencyGraph.from_directory(_repository(repo_path))
+    index = _workspace(repo_path).index
     graph = index.get_impact_subgraph(symbol_name, depth)
     return describe_impact(index, graph)
 
@@ -53,15 +81,13 @@ def analyze_impact(repo_path: str, symbol_name: str, depth: int = 2) -> Impact:
 @mcp.tool(annotations=READ_ONLY)
 def find_related_tests(repo_path: str, symbol_name: str) -> list[str]:
     """Return sorted dotted test names to pass directly as test_targets for verification."""
-    return DependencyGraph.from_directory(_repository(repo_path)).find_related_tests(
-        symbol_name
-    )
+    return _workspace(repo_path).index.find_related_tests(symbol_name)
 
 
 @mcp.tool(annotations=READ_ONLY)
 def find_cycles(repo_path: str) -> dict[str, list[list[str]]]:
     """List import cycles and call cycles separately, including self-recursion."""
-    return DependencyGraph.from_directory(_repository(repo_path)).find_circular_dependencies()
+    return _workspace(repo_path).index.find_circular_dependencies()
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, openWorldHint=True))

@@ -25,6 +25,7 @@ EXCLUDED = ASTParser.ignored | {
     ".mypy_cache",
     ".ruff_cache",
     ".pytest_cache",
+    ".cgv_cache",
     ".env",
     ".coverage",
 }

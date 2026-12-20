@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
-import tokenize
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib.util import resolve_name
 from pathlib import Path
 from typing import Literal
@@ -32,6 +32,15 @@ class Import:
     alias: str | None
     level: int
     line: int
+    relative: str = ""
+
+    def in_package(self, package: str) -> Import:
+        if not self.relative:
+            return self
+        module = self.relative
+        with suppress(ImportError):
+            module = resolve_name(module, package)
+        return replace(self, module=module)
 
     @property
     def target(self) -> str:
@@ -47,6 +56,13 @@ class Call:
     name: str
     line: int
     column: int
+    target: str | None
+
+
+@dataclass(frozen=True)
+class Binding:
+    annotation: str | None
+    value: str | None
 
 
 @dataclass
@@ -65,9 +81,37 @@ class Symbol:
     is_async: bool = False
     imports: list[Import] = field(default_factory=list)
     calls: list[Call] = field(default_factory=list)
-    # Simple local assignments such as "service = Service()".
-    bindings: dict[str, str | None] = field(default_factory=dict)
+    bindings: dict[str, list[Binding]] = field(default_factory=dict)
     docstring: str = ""
+
+
+@dataclass(frozen=True)
+class FileState:
+    path: Path
+    mtime_ns: int
+    size: int
+    sha256: str
+    module: str
+    symbols: dict[str, Symbol] = field(default_factory=dict)
+    error: str | None = None
+
+    def rebase(self, module: str, package: str) -> FileState:
+        """A new root or src/__init__.py can change names without changing this file."""
+
+        def qualify(name: str) -> str:
+            return module + name[len(self.module) :]
+
+        symbols = {
+            qualify(name): replace(
+                symbol,
+                name=qualify(name),
+                module=module,
+                parent=qualify(symbol.parent) if symbol.parent else None,
+                imports=[item.in_package(package) for item in symbol.imports],
+            )
+            for name, symbol in self.symbols.items()
+        }
+        return replace(self, module=module, symbols=symbols)
 
 
 @dataclass
@@ -75,6 +119,22 @@ class Project:
     root: Path
     symbols: dict[str, Symbol] = field(default_factory=dict)
     errors: dict[Path, str] = field(default_factory=dict)
+    files: dict[Path, FileState] = field(default_factory=dict)
+
+
+def _chain(node: ast.expr) -> str | None:
+    """Keep receiver structure once, without reparsing expressions during resolution."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute) and (owner := _chain(node.value)):
+        return f"{owner}.{node.attr}"
+    if isinstance(node, ast.Call):
+        name = _chain(node.func)
+        if name == "super" and (node.args or node.keywords):
+            return None
+        if name and not name.endswith("()"):
+            return name + "()"
+    return None
 
 
 def _source(node: ast.AST | None) -> str | None:
@@ -102,8 +162,8 @@ def _parameters(args: ast.arguments) -> tuple[Parameter, ...]:
 
 
 class _Visitor(ast.NodeVisitor):
-    def __init__(self, project: Project, module: Symbol, package: str) -> None:
-        self.project = project
+    def __init__(self, module: Symbol, package: str) -> None:
+        self.symbols = {module.name: module}
         self.scope = module
         self.package = package
 
@@ -124,7 +184,7 @@ class _Visitor(ast.NodeVisitor):
         )
 
     def _body(self, symbol: Symbol, body: list[ast.stmt]) -> None:
-        self.project.symbols[symbol.name] = symbol
+        self.symbols[symbol.name] = symbol
         parent, self.scope = self.scope, symbol
         for statement in body:
             self.visit(statement)
@@ -157,35 +217,40 @@ class _Visitor(ast.NodeVisitor):
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         module = "." * node.level + (node.module or "")
-        if node.level:
-            # Keep the original dots if the import crosses the package boundary.
-            with suppress(ImportError):
-                module = resolve_name(module, self.package)
         for item in node.names:
-            self.scope.imports.append(
-                Import(module, item.name, item.asname, node.level, node.lineno)
+            binding = Import(
+                module,
+                item.name,
+                item.asname,
+                node.level,
+                node.lineno,
+                relative=module if node.level else "",
             )
+            self.scope.imports.append(binding.in_package(self.package))
 
     def visit_Call(self, node: ast.Call) -> None:
-        self.scope.calls.append(Call(ast.unparse(node.func), node.lineno, node.col_offset))
+        self.scope.calls.append(
+            Call(ast.unparse(node.func), node.lineno, node.col_offset, _chain(node.func))
+        )
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         for target in node.targets:
-            if isinstance(target, ast.Name):
-                self._bind(target.id, node.value)
+            self._bind(target, node.value)
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        if isinstance(node.target, ast.Name) and node.value:
-            self._bind(node.target.id, node.value)
+        self._bind(node.target, node.value, _source(node.annotation))
         self.generic_visit(node)
 
-    def _bind(self, name: str, value: ast.expr) -> None:
-        inferred = ast.unparse(value.func) if isinstance(value, ast.Call) else None
-        if name in self.scope.bindings and self.scope.bindings[name] != inferred:
-            inferred = None
-        self.scope.bindings[name] = inferred
+    def _bind(
+        self, target: ast.expr, value: ast.expr | None, annotation: str | None = None
+    ) -> None:
+        name = _chain(target)
+        if name and ("." not in name or name.startswith("self.")):
+            # An empty string denotes an assignment with no statically known receiver.
+            expression = (_chain(value) or "") if value is not None else None
+            self.scope.bindings.setdefault(name, []).append(Binding(annotation, expression))
 
 
 class ASTParser:
@@ -203,11 +268,16 @@ class ASTParser:
         }
     )
 
-    def parse_project(self, root: str | Path) -> Project:
+    def parse_project(
+        self, root: str | Path, *, previous: dict[Path, FileState] | None = None
+    ) -> Project:
         root = Path(root).resolve()
         if not root.is_dir():
             raise NotADirectoryError(root)
         project = Project(root)
+        previous = previous or {}
+        root_package = (root / "__init__.py").is_file()
+        src_package = (root / "src/__init__.py").is_file()
         for directory, dirs, files in os.walk(root):
             dirs[:] = sorted(
                 d
@@ -218,41 +288,66 @@ class ASTParser:
             )
             for filename in sorted(files):
                 path = Path(directory) / filename
-                if filename.endswith(".py") and not path.is_symlink():
-                    self._parse_file(path, project)
+                if not filename.endswith(".py") or path.is_symlink():
+                    continue
+                relative = path.relative_to(root)
+                parts = list(relative.with_suffix("").parts)
+                if root_package:
+                    parts.insert(0, root.name)
+                elif len(parts) > 1 and parts[0] == "src" and not src_package:
+                    parts.pop(0)
+                is_init = parts[-1] == "__init__"
+                if is_init:
+                    parts.pop()
+                name = ".".join(parts)
+                package = name if is_init else name.rpartition(".")[0]
+                try:
+                    state = self._read(path, relative, name, package, previous.get(relative))
+                except OSError as exc:
+                    project.errors[relative] = str(exc)
+                    continue
+                if name in project.symbols:
+                    prior = project.symbols[name].path
+                    raise ValueError(f"Duplicate symbol {name!r} in {relative} and {prior}")
+                project.files[relative] = state
+                if state.error:
+                    project.errors[relative] = state.error
+                project.symbols.update(state.symbols)
         return project
 
-    def _parse_file(self, path: Path, project: Project) -> None:
-        relative = path.relative_to(project.root)
-        parts = list(relative.with_suffix("").parts)
-        if (project.root / "__init__.py").is_file():
-            parts.insert(0, project.root.name)
-        elif (
-            len(parts) > 1
-            and parts[0] == "src"
-            and not (project.root / "src/__init__.py").is_file()
-        ):
-            parts.pop(0)
-        package_init = parts[-1] == "__init__"
-        if package_init:
-            parts.pop()
-        name = ".".join(parts)
-        if name in project.symbols:
-            raise ValueError(
-                f"Duplicate symbol {name!r} in {relative} and {project.symbols[name].path}"
-            )
+    def _read(
+        self, path: Path, relative: Path, name: str, package: str, old: FileState | None
+    ) -> FileState:
+        # Hash the exact bytes passed to ast.parse, even on a timestamp/size match.
+        with path.open("rb") as stream:
+            data = stream.read()
+            mtime = os.fstat(stream.fileno()).st_mtime_ns
+        digest = hashlib.sha256(data).hexdigest()
+        if old and old.sha256 == digest and old.path.parts == relative.parts:
+            if old.module != name:
+                old = old.rebase(name, package)
+            return old if old.mtime_ns == mtime else replace(old, mtime_ns=mtime)
+        state = FileState(relative, mtime, len(data), digest, name)
+        return self._parse_file(state, data, package)
+
+    def _parse_file(self, state: FileState, data: bytes, package: str) -> FileState:
         try:
-            with tokenize.open(path) as source:
-                code = source.read()
-            tree = ast.parse(code, filename=str(relative))
-        except (OSError, SyntaxError, UnicodeError) as exc:
-            project.errors[relative] = str(exc)
-            return
-        module = Symbol(name, "module", name, None, relative, 1, max(1, len(code.splitlines())))
-        module.docstring = ast.get_docstring(tree) or ""
-        project.symbols[name] = module
-        package = name if package_init else name.rpartition(".")[0]
-        _Visitor(project, module, package).visit(tree)
+            tree = ast.parse(data, filename=str(state.path))
+        except (SyntaxError, UnicodeError) as exc:
+            return replace(state, error=str(exc))
+        module = Symbol(
+            state.module,
+            "module",
+            state.module,
+            None,
+            state.path,
+            1,
+            max(1, len(data.splitlines())),
+            docstring=ast.get_docstring(tree) or "",
+        )
+        visitor = _Visitor(module, package)
+        visitor.visit(tree)
+        return replace(state, symbols=visitor.symbols)
 
 
 def parse_project(root: str | Path) -> Project:

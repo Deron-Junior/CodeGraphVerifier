@@ -133,6 +133,19 @@ async def test_stdio_graph_tools(repo: Path):
         zero = await call(session, repo, "analyze_impact", symbol_name="increment", depth=0)
         assert len(zero["nodes"]) == 1 and not zero["edges"]
 
+        # A long-lived server must invalidate both the graph and its fitted text index.
+        (repo / "src/helper.py").write_text(
+            'def adjust(n):\n    """Read inventory."""\n    return n\n', encoding="utf-8"
+        )
+        assert await call(session, repo, "find_cycles") == {"imports": [], "calls": []}
+        tests = await call(session, repo, "find_related_tests", symbol_name="increment")
+        assert tests["result"] == ["tests.test_values.TestValues.test_direct"]
+        updated = await call(session, repo, "locate_bug_context", issue_description="inventory")
+        assert updated["seeds"][0]["name"] == "helper.adjust"
+        assert "return n" in updated["code_slice"]
+        old = await call(session, repo, "locate_bug_context", issue_description="delivery")
+        assert not old["seeds"]
+
 
 @pytest.mark.anyio
 async def test_stdio_selected_tests_and_broken_patch(repo: Path):

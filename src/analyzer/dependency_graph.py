@@ -7,7 +7,7 @@ from pathlib import Path
 import networkx as nx
 
 from ._resolver import Resolver
-from .ast_parser import Project, parse_project
+from .ast_parser import ASTParser, Project
 
 
 class DependencyGraph:
@@ -15,6 +15,7 @@ class DependencyGraph:
 
     def __init__(self, project: Project):
         self.project = project
+        self._cache = None
         self.graph = nx.MultiDiGraph()
         resolver = Resolver(project)
         for name, symbol in project.symbols.items():
@@ -41,7 +42,7 @@ class DependencyGraph:
                 if target and (name != symbol.module or target != module):
                     self._link(name, target, "references")
             for call in symbol.calls:
-                target = resolver.resolve(symbol, call.name)
+                target = resolver.resolve(symbol, call.target)
                 if target:
                     self._link(name, target, "calls")
                     if project.symbols[target].kind == "class" and (
@@ -50,8 +51,44 @@ class DependencyGraph:
                         self._link(name, init, "calls")
 
     @classmethod
-    def from_directory(cls, root: str | Path) -> DependencyGraph:
-        return cls(parse_project(root))
+    def from_directory(
+        cls, root: str | Path, *, cache_dir: str | Path | None = None
+    ) -> DependencyGraph:
+        root = Path(root).resolve()
+        cache = None
+        previous = {}
+        if cache_dir is not None:
+            from ._cache import ModuleCache
+
+            cache = ModuleCache(Path(cache_dir).resolve(), root)
+            previous = cache.load()
+        project = ASTParser().parse_project(root, previous=previous)
+        index = cls(project)
+        index._cache = cache
+        if cache and project.files != previous:
+            cache.save(project.files)
+        return index
+
+    def refresh(self) -> bool:
+        """Rescan the working tree and rebuild cross-file edges only after source changes."""
+        old = self.project
+        current = ASTParser().parse_project(old.root, previous=old.files)
+        if current.files == old.files and current.errors == old.errors:
+            return False
+        changed = (
+            current.files.keys() != old.files.keys()
+            or current.errors != old.errors
+            or any(
+                file.symbols is not old.files[path].symbols
+                for path, file in current.files.items()
+            )
+        )
+        # Build a complete replacement first. Removed symbols cannot leave dangling edges.
+        graph = DependencyGraph(current).graph if changed else self.graph
+        if self._cache:
+            self._cache.save(current.files)
+        self.project, self.graph = current, graph
+        return changed
 
     def _link(self, source: str, target: str, kind: str) -> None:
         self.graph.add_edge(source, target, key=kind, kind=kind)

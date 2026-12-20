@@ -74,15 +74,35 @@ class SourceChunk:
 class HybridIssueLocator:
     """Reuse a fitted index across queries on the same repository snapshot."""
 
-    def __init__(self, index: DependencyGraph | str | Path):
-        self.index = (
-            index
-            if isinstance(index, DependencyGraph)
-            else DependencyGraph.from_directory(index)
-        )
-        self.names = sorted(self.index.project.symbols)
-        documents = [_document(self.index.project.symbols[name]) for name in self.names]
-        self._bm25 = None
+    def __init__(
+        self, index: DependencyGraph | str | Path, *, cache_dir: str | Path | None = None
+    ):
+        if isinstance(index, DependencyGraph):
+            if cache_dir is not None:
+                raise ValueError("Configure cache_dir when constructing the graph")
+            self.index = index
+        else:
+            self.index = DependencyGraph.from_directory(index, cache_dir=cache_dir)
+        self._snapshot = None
+        self._fit()
+
+    def refresh(self) -> bool:
+        """Refresh graph edges, fitting lexical models only if indexed terms changed."""
+        self.index.refresh()
+        if self._snapshot is self.index.graph:
+            return False
+        self._fit()
+        return True
+
+    def _fit(self) -> None:
+        names = sorted(self.index.project.symbols)
+        documents = [_document(self.index.project.symbols[name]) for name in names]
+        if self._snapshot is not None and names == self.names and documents == self._documents:
+            self._snapshot = self.index.graph
+            return
+        self.names, self._documents = names, documents
+        self._snapshot = self.index.graph
+        self._bm25 = self._vectorizer = self._matrix = None
         if not any(documents):
             return
 
@@ -93,6 +113,8 @@ class HybridIssueLocator:
 
     def search(self, issue_description: str, top_k: int = 5) -> list[Seed]:
         """Rank matching symbols by equally weighted, peak-normalized lexical scores."""
+        if self._snapshot is not self.index.graph:
+            self._fit()  # A shared graph may have been refreshed by another caller.
         if top_k < 1:
             raise ValueError("top_k must be positive")
         if self._bm25 is None:

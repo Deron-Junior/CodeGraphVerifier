@@ -2,28 +2,97 @@
 
 from __future__ import annotations
 
-import ast
 from collections.abc import Iterator
+from dataclasses import dataclass
 
 from .ast_parser import Import, Project, Symbol
+
+type Trail = frozenset[tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class _Ref:
+    name: str
+    # A value of type T can receive methods, but calling it is not a call to T().
+    instance: bool = False
 
 
 class Resolver:
     def __init__(self, project: Project):
         self.symbols = project.symbols
-        self.imports = {
-            s.name: {i.binding: i for i in s.imports if i.member != "*"}
-            for s in self.symbols.values()
-        }
-        self.bases: dict[str, list[str]] = {}
+        self.imports: dict[str, dict[str, Import | None]] = {}
+        self.mutable_fields: set[tuple[str, str]] = set()
         for symbol in self.symbols.values():
-            if symbol.kind == "class":
-                scope = self.symbols[symbol.parent]
-                self.bases[symbol.name] = [
-                    target
-                    for base in symbol.bases
-                    if (target := self.resolve(scope, base.split("[", 1)[0]))
-                ]
+            if symbol.kind == "method" and not symbol.name.endswith(".__init__"):
+                self.mutable_fields.update(
+                    (symbol.parent, key.removeprefix("self."))
+                    for key in symbol.bindings
+                    if key.startswith("self.")
+                )
+            table: dict[str, Import | None] = {}
+            for item in symbol.imports:
+                if item.member == "*":
+                    continue
+                old = table.get(item.binding)
+                # Multiple plain imports of submodules still bind the same package.
+                plain = old and not any((old.member, old.alias, item.member, item.alias))
+                if (
+                    item.binding in table
+                    and not plain
+                    and (not old or old.target != item.target)
+                ):
+                    table[item.binding] = None
+                else:
+                    table[item.binding] = item
+            self.imports[symbol.name] = table
+
+        self.bases: dict[str, list[str]] = {}
+        self.mro: dict[str, tuple[str, ...] | None] = {}
+        for cls in self.symbols.values():
+            if cls.kind != "class":
+                continue
+            bases = self.bases[cls.name] = []
+            for expression in cls.bases:
+                base = expression.split("[", 1)[0]
+                target = self._type(self.symbols[cls.parent], base)
+                if target:
+                    bases.append(target)
+                elif base != "object":
+                    self.mro[cls.name] = None
+        for name in self.bases:
+            self._linearize(name)
+
+    def _linearize(self, name: str) -> tuple[str, ...] | None:
+        """C3 merge. Unknown, cyclic and inconsistent orders stay unresolved."""
+        if name in self.mro:
+            return self.mro[name]
+        self.mro[name] = None  # also guards against a cycle in the base definitions
+        parents = self.bases[name]
+        sequences = []
+        for parent in parents:
+            order = self._linearize(parent)
+            if order is None:
+                return None
+            sequences.append(list(order))
+        sequences.append(parents.copy())
+        result = [name]
+        while any(sequences):
+            candidate = next(
+                (
+                    seq[0]
+                    for seq in sequences
+                    if seq and not any(seq[0] in other[1:] for other in sequences)
+                ),
+                None,
+            )
+            if candidate is None:
+                return None
+            result.append(candidate)
+            for seq in sequences:
+                if seq and seq[0] == candidate:
+                    seq.pop(0)
+        self.mro[name] = tuple(result)
+        return self.mro[name]
 
     def imported(self, item: Import) -> str | None:
         """Follow re-exports, stopping on import cycles."""
@@ -40,96 +109,190 @@ class Resolver:
             name = alias.target
         return None
 
-    def member(self, owner: str, attr: str) -> str | None:
-        return self._member(owner, attr, set())
-
-    def _member(self, owner: str, attr: str, seen: set[str]) -> str | None:
-        if owner in seen:
-            return None
-        seen.add(owner)
+    def _static(self, owner: str, attr: str) -> str | None:
         candidate = f"{owner}.{attr}"
         if candidate in self.symbols:
             return candidate
         if alias := self.imports.get(owner, {}).get(attr):
             return self.imported(alias)
-        for base in self.bases.get(owner, []):
-            if found := self._member(base, attr, seen):
-                return found
+        return None
+
+    def member(self, owner: str, attr: str, *, after_self: bool = False) -> str | None:
+        order = self.mro.get(owner) or (owner,)
+        for cls in order[1:] if after_self else order:
+            if attr in self.symbols[cls].bindings:
+                return None
+            if target := self._static(cls, attr):
+                return target
         return None
 
     def _scopes(self, symbol: Symbol) -> Iterator[Symbol]:
         yield symbol
         while symbol.parent:
             symbol = self.symbols[symbol.parent]
-            # Methods do not close over names in the class namespace.
             if symbol.kind != "class":
                 yield symbol
 
-    def _name(self, scope: Symbol, name: str, seen: set[tuple[str, str]]) -> str | None:
+    def _global(self, local: Symbol, name: str) -> str | None:
+        item = self.imports[local.name].get(name)
+        if item and not item.member and not item.alias:
+            return item.binding  # import pkg.tools binds pkg, even for namespace packages
+        return self._static(local.name, name)
+
+    def _type(self, scope: Symbol, annotation: str) -> str | None:
+        """Only simple, optionally quoted, class paths in the declaration's scope."""
+        if annotation[:1] in ("'", '"') and annotation[-1:] == annotation[:1]:
+            annotation = annotation[1:-1]
+        parts = annotation.split(".")
+        if not all(part.isidentifier() for part in parts):
+            return None
         for local in self._scopes(scope):
-            if local.kind == "method" and name in {"self", "cls"}:
-                return local.parent
-            if name in local.bindings:
-                constructor = local.bindings[name]
-                if not constructor or (local.name, name) in seen:
+            if parts[0] in local.bindings:
+                return None
+            target = self._global(local, parts[0])
+            if not target:
+                if parts[0] in self.imports[local.name]:
                     return None
-                seen.add((local.name, name))
-                target = self.resolve(local, constructor, seen)
-                if target and self.symbols[target].kind == "class":
-                    return target
-                return None
-            if any(p.name == name for p in local.parameters):
-                return None
-            candidate = f"{local.name}.{name}"
-            if candidate in self.symbols:
-                return candidate
-            if item := self.imports[local.name].get(name):
-                if not item.member and not item.alias:
-                    # import pkg.tools binds pkg, even for namespace packages.
-                    return item.binding
-                return self.imported(item)
+                continue
+            for attr in parts[1:]:
+                target = self._static(target, attr)
+                if not target:
+                    return None
+            if target in self.symbols and self.symbols[target].kind == "class":
+                return target
+            return None
         return None
 
-    def resolve(
-        self, scope: Symbol, expression: str, seen: set[tuple[str, str]] | None = None
-    ) -> str | None:
-        """Resolve dotted references and method receivers, leaving dynamic calls unknown."""
-        seen = set() if seen is None else seen
-        if expression.isidentifier():
-            target = self._name(scope, expression, seen)
-            return target if target in self.symbols else None
-        try:
-            node = ast.parse(expression, mode="eval").body
-        except SyntaxError:
+    def _binding(
+        self, scope: Symbol, name: str, trail: Trail, declared: _Ref | None = None
+    ) -> _Ref | None:
+        """All assignments must support a single receiver type."""
+        key = (scope.name, name)
+        if key in trail:
             return None
-        attrs = []
-        while isinstance(node, ast.Attribute):
-            attrs.append(node.attr)
-            node = node.value
+        types = {declared.name} if declared else set()
+        for binding in scope.bindings[name]:
+            if binding.annotation:
+                types.add(self._type(scope, binding.annotation))
+            if binding.value is not None:
+                value = self._reference(scope, binding.value, trail | {key})
+                if value and value.instance:
+                    types.add(value.name)
+                elif not (
+                    (declared or binding.annotation)
+                    and binding.value not in scope.bindings
+                    and any(
+                        p.name == binding.value and not p.annotation for p in scope.parameters
+                    )
+                ):
+                    return None
+        if len(types) == 1 and None not in types:
+            return _Ref(types.pop(), instance=True)
+        return None
 
-        if isinstance(node, ast.Name):
-            target = self._name(scope, node.id, seen)
-        elif isinstance(node, ast.Call) and attrs:
-            if isinstance(node.func, ast.Name) and node.func.id == "super" and not node.args:
-                method = next((s for s in self._scopes(scope) if s.kind == "method"), None)
-                if not method:
-                    return None
-                attr = attrs.pop()
-                target = None
-                for base in self.bases.get(method.parent, []):
-                    if target := self.member(base, attr):
-                        break
-            else:
-                target = self.resolve(scope, ast.unparse(node.func), seen)
-                if not target or self.symbols[target].kind != "class":
-                    return None
-        else:
+    def _name(self, scope: Symbol, name: str, trail: Trail) -> _Ref | None:
+        for local in self._scopes(scope):
+            param = next((p for p in local.parameters if p.name == name), None)
+            if name in local.bindings:
+                return None if param else self._binding(local, name, trail)
+            if param:
+                if (
+                    local.kind == "method"
+                    and name in {"self", "cls"}
+                    and param == local.parameters[0]
+                    and "staticmethod" not in local.decorators
+                ):
+                    return _Ref(local.parent, instance=name == "self")
+                if param.annotation and param.kind not in {"var_positional", "var_keyword"}:
+                    declaration = self.symbols[local.parent]
+                    if target := self._type(declaration, param.annotation):
+                        return _Ref(target, instance=True)
+                return None
+            if target := self._global(local, name):
+                return _Ref(target)
+            if name in self.imports[local.name]:
+                return None
+        return None
+
+    def _attribute(self, ref: _Ref, attr: str, trail: Trail) -> _Ref | None:
+        if ref.name not in self.symbols:  # implicit namespace package
+            return _Ref(f"{ref.name}.{attr}")
+        owner = self.symbols[ref.name]
+        if owner.kind not in {"class", "module"}:
             return None
+        for cls in self.mro.get(ref.name) or (ref.name,):
+            if ref.instance and (cls, attr) in self.mutable_fields:
+                return None
+            scope = self.symbols[cls]
+            init = self.symbols.get(f"{cls}.__init__") if ref.instance else None
+            field = f"self.{attr}"
+            if init and field in init.bindings:
+                declared = None
+                if attr in scope.bindings:
+                    declared = self._binding(scope, attr, trail)
+                    if not declared:
+                        return None
+                return self._binding(init, field, trail, declared)
+            if attr in scope.bindings:
+                return self._binding(scope, attr, trail)
+            if target := self._static(cls, attr):
+                return _Ref(target)
+        return None
 
-        while target and attrs:
-            attr = attrs.pop()
-            if target not in self.symbols:  # implicit namespace package
-                target = f"{target}.{attr}"
-            else:
-                target = self.member(target, attr)
-        return target if target in self.symbols else None
+    def _returned(self, ref: _Ref) -> _Ref | None:
+        target = self.symbols.get(ref.name)
+        if ref.instance or not target:
+            return None
+        if target.kind == "class":
+            return _Ref(ref.name, instance=True)
+        if target.returns and not target.is_async and "property" not in target.decorators:
+            result = self._type(self.symbols[target.parent], target.returns)
+            return _Ref(result, instance=True) if result else None
+        return None
+
+    def _reference(self, scope: Symbol, expression: str, trail: Trail) -> _Ref | None:
+        if not expression:
+            return None
+        parts = expression.split(".")
+        ref = None
+        if parts[0] == "super()":
+            if (
+                len(parts) < 2
+                or scope.kind != "method"
+                or "staticmethod" in scope.decorators
+                or not scope.parameters
+                or any(
+                    "super" in local.bindings
+                    or "super" in self.imports[local.name]
+                    or f"{local.name}.super" in self.symbols
+                    or any(p.name == "super" for p in local.parameters)
+                    for local in self._scopes(scope)
+                )
+            ):
+                return None
+            parts.pop(0)
+            target = self.member(scope.parent, parts[0].removesuffix("()"), after_self=True)
+            if not target:
+                return None
+            ref = _Ref(target)
+        for i, part in enumerate(parts):
+            name = part.removesuffix("()")
+            if i:
+                ref = self._attribute(ref, name, trail)
+            elif ref is None:
+                ref = self._name(scope, name, trail)
+            if ref and part.endswith("()"):
+                ref = self._returned(ref)
+            if not ref:
+                return None
+        return ref
+
+    def resolve(self, scope: Symbol, expression: str | None) -> str | None:
+        if not expression:
+            return None
+        ref = self._reference(scope, expression, frozenset())
+        if ref and not ref.instance and ref.name in self.symbols:
+            target = self.symbols[ref.name]
+            if target.kind != "module" and "property" not in target.decorators:
+                return ref.name
+        return None

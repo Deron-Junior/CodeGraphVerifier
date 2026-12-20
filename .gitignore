@@ -35,6 +35,7 @@ htmlcov/
 .pyright/
 .ruff_cache/
 .uv-cache/
+.cgv_cache/
 /benchmarks/results.json
 
 # Editors and OS files

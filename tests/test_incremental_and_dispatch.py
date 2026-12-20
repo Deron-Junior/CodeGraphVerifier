@@ -1,0 +1,390 @@
+"""Incremental and cold graphs must give the same answers after each edit."""
+
+import ast
+import hashlib
+import os
+from pathlib import Path
+from textwrap import dedent
+
+import networkx as nx
+import pytest
+
+from analyzer import DependencyGraph
+from mcp_server import server
+from retriever.issue_locator import HybridIssueLocator
+
+
+def write(root: Path, name: str, source: str) -> Path:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(dedent(source).lstrip(), encoding="utf-8", newline="\n")
+    return path
+
+
+@pytest.fixture
+def parsed(monkeypatch):
+    paths = []
+    original = ast.parse
+
+    def track(source, filename="<unknown>", *args, **kwargs):
+        paths.append(Path(filename).as_posix())
+        return original(source, filename, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", track)
+    return paths
+
+
+def assert_cold(index):
+    cold = DependencyGraph.from_directory(index.project.root)
+    assert index.project == cold.project
+    assert nx.utils.graphs_equal(index.graph, cold.graph)
+    assert index.find_circular_dependencies() == cold.find_circular_dependencies()
+    for name in cold.graph:
+        assert index.find_related_tests(name) == cold.find_related_tests(name)
+        assert nx.utils.graphs_equal(
+            index.get_impact_subgraph(name, 3), cold.get_impact_subgraph(name, 3)
+        )
+
+
+def test_refresh_file_lifecycle_and_hash_fallback(tmp_path, parsed):
+    write(tmp_path, "test_app.py", "import api\ndef test_run(): api.run()")
+    index = DependencyGraph.from_directory(tmp_path)
+    caller = index.project.symbols["test_app.test_run"]
+
+    def check(*expected, changed=True):
+        parsed.clear()
+        assert index.refresh() is changed
+        assert parsed == list(expected)
+        assert index.project.symbols["test_app.test_run"] is caller
+        assert_cold(index)
+
+    check(changed=False)
+    api = write(
+        tmp_path,
+        "api.py",
+        """
+        def run(): foo()
+        def foo(): run()
+        def bar(): pass
+    """,
+    )
+    check("api.py")
+    state = index.project.files[Path("api.py")]
+    assert state.path == Path("api.py")
+    assert state.size == api.stat().st_size
+    assert state.mtime_ns == api.stat().st_mtime_ns
+    assert state.sha256 == hashlib.sha256(api.read_bytes()).hexdigest()
+    assert index.find_related_tests("foo") == ["test_app.test_run"]
+    assert index.find_circular_dependencies()["calls"] == [["api.foo", "api.run"]]
+
+    api.write_bytes(api.read_bytes().replace(b"run(): foo()", b"run(): bar()"))
+    os.utime(api, ns=(state.mtime_ns, state.mtime_ns))
+    check("api.py")
+    assert index.find_related_tests("bar") == ["test_app.test_run"]
+    assert index.find_related_tests("foo") == []
+    assert index.find_circular_dependencies()["calls"] == []
+
+    os.utime(api, ns=(state.mtime_ns, state.mtime_ns + 2_000_000_000))
+    check(changed=False)
+    assert index.project.files[state.path].mtime_ns == api.stat().st_mtime_ns
+    moved = api.rename(tmp_path / "moved.py")
+    check("moved.py")
+    assert index.find_related_tests("bar") == [] and "api" not in index.graph
+    moved.unlink()
+    check()
+    assert not any(n.startswith("moved") for n in index.graph)
+    assert [p.name for p in tmp_path.iterdir()] == ["test_app.py"]
+
+
+def test_rebase_and_syntax_error_recovery(tmp_path, parsed):
+    write(tmp_path, "src/pkg/a.py", "from .b import work\ndef test_ok(): work()")
+    write(tmp_path, "src/pkg/b.py", "def work(): pass")
+    index = DependencyGraph.from_directory(tmp_path)
+    parsed.clear()
+    init = write(tmp_path, "src/__init__.py", "")
+    index.refresh()
+    assert parsed == ["src/__init__.py"]
+    assert index.find_related_tests("work") == ["src.pkg.a.test_ok"]
+    assert_cold(index)
+    init.unlink()
+    parsed.clear()
+    index.refresh()
+    assert parsed == []
+    assert_cold(index)
+
+    write(tmp_path, "src/pkg/b.py", "def broken(")
+    index.refresh()
+    assert "pkg.b.work" not in index.graph
+    assert Path("src/pkg/b.py") in index.project.errors
+    assert_cold(index)
+    parsed.clear()
+    assert not index.refresh() and not parsed
+    write(tmp_path, "src/pkg/b.py", "def work(): return 1")
+    index.refresh()
+    assert parsed == ["src/pkg/b.py"]
+    assert not index.project.errors
+    assert_cold(index)
+
+
+def test_opt_in_cache_and_corruption_recovery(tmp_path, parsed):
+    root, cache = tmp_path / "project", tmp_path / "cache"
+    write(
+        root,
+        "lib.py",
+        """
+        class Service:
+            def load(self): pass
+        def test_run():
+            x: Service = Service()
+            x.load()
+    """,
+    )
+    write(root, "extra.py", "from lib import Service")
+    index = DependencyGraph.from_directory(root, cache_dir=cache)
+    assert index.find_related_tests("Service.load") == ["lib.test_run"]
+    assert not (root / ".cgv_cache").exists()
+    parsed.clear()
+    warm = DependencyGraph.from_directory(root, cache_dir=cache)
+    assert not parsed
+    assert warm.project == index.project
+    write(root, "extra.py", "from lib import Service as S\ndef get() -> S: return S()")
+    warm.refresh()
+    assert parsed == ["extra.py"]
+    parsed.clear()
+    assert DependencyGraph.from_directory(root, cache_dir=cache).project == warm.project
+    assert not parsed
+    next(cache.glob("*.json")).write_text("{broken", encoding="utf-8")
+    rebuilt = DependencyGraph.from_directory(root, cache_dir=cache)
+    assert parsed == ["extra.py", "lib.py"]
+    assert_cold(rebuilt)
+
+
+def test_locator_refits_only_when_documents_change(tmp_path):
+    write(tmp_path, "api.py", 'def run():\n    """Read invoices."""\n    return 1')
+    locator = HybridIssueLocator(tmp_path)
+    model, matrix = locator._bm25, locator._matrix
+    assert not locator.refresh()
+    write(tmp_path, "api.py", 'def run():\n    """Read invoices."""\n    return 2')
+    assert locator.refresh()
+    assert locator._bm25 is model and locator._matrix is matrix
+    assert "return 2" in locator.locate("invoices")["code_slice"]
+    write(tmp_path, "api.py", 'def run():\n    """Read receipts."""\n    return 2')
+    locator.refresh()
+    assert locator._bm25 is not model and locator._matrix is not matrix
+    assert locator.search("invoices") == []
+    assert locator.search("receipts")[0]["name"] == "api.run"
+    (tmp_path / "api.py").unlink()
+    locator.refresh()
+    assert not locator.search("receipts") and not locator.index.graph
+    write(tmp_path, "new.py", "def receipts(): pass")
+    locator.refresh()
+    assert locator.search("receipts")[0]["name"] == "new.receipts"
+
+
+def test_mcp_reuses_indexes_and_refreshes_before_each_query(tmp_path, parsed):
+    write(tmp_path, "api.py", "def original(): pass")
+    write(tmp_path, "test_api.py", "from api import original\ndef test_run(): original()")
+    root = str(tmp_path)
+    assert server.find_related_tests(root, "original") == ["test_api.test_run"]
+    parsed.clear()
+    assert server.locate_bug_context(root, "original")["seeds"]
+    assert server.analyze_impact(root, "original")["nodes"]
+    assert not parsed
+    write(tmp_path, "api.py", "def replacement(): replacement()")
+    assert server.find_cycles(root)["calls"] == [["api.replacement"]]
+    assert (
+        server.locate_bug_context(root, "replacement")["seeds"][0]["name"] == "api.replacement"
+    )
+    assert parsed == ["api.py"]
+    assert server.find_related_tests(root, "replacement") == []
+    assert server.locate_bug_context(root, "original")["seeds"] == []
+
+
+def calls(index, source):
+    return {v for _, v, key in index.graph.out_edges(source, keys=True) if key == "calls"}
+
+
+@pytest.fixture
+def services(tmp_path):
+    write(
+        tmp_path,
+        "services.py",
+        """
+        class Reader:
+            def fetch(self): pass
+        class Shadow:
+            def fetch(self): pass
+        def factory() -> "Reader": return Reader()
+        class Provider:
+            def create(self) -> Reader: return Reader()
+            def unknown(self): return Reader()
+    """,
+    )
+    return tmp_path
+
+
+def test_parameter_and_local_types_reject_ambiguous_values(services):
+    write(
+        services,
+        "client.py",
+        """
+        from services import Reader as Source, Shadow
+        def typed(arg: "Source"): arg.fetch()
+        def local():
+            value: Source
+            value.fetch()
+        def either(arg: Source | Shadow): arg.fetch()
+        def dynamic(arg): arg.fetch()
+        def qualified():
+            import services as svc
+            value: svc.Reader = svc.Reader()
+            value.fetch()
+        def ambiguous_import(flag):
+            if flag:
+                from services import Reader as Service
+            else:
+                from services import Shadow as Service
+            item: Service
+            item.fetch()
+        def conflicting(flag):
+            value = Source()
+            if flag:
+                value = Shadow()
+            value.fetch()
+        def reassigned(arg: Source):
+            arg = unknown()
+            arg.fetch()
+        def callback(arg: Source): arg()
+    """,
+    )
+    index = DependencyGraph.from_directory(services)
+    for name in ("typed", "local"):
+        assert calls(index, f"client.{name}") == {"services.Reader.fetch"}
+    assert "services.Reader.fetch" in calls(index, "client.qualified")
+    assert "services.Shadow.fetch" not in calls(index, "client.qualified")
+    for name in (
+        "either",
+        "dynamic",
+        "conflicting",
+        "reassigned",
+        "callback",
+        "ambiguous_import",
+    ):
+        assert not any(n.endswith(".fetch") for n in calls(index, f"client.{name}"))
+    assert not calls(index, "client.callback")
+
+
+def test_instance_fields_from_constructor_and_class(services):
+    write(
+        services,
+        "client.py",
+        """
+        from services import Reader, Shadow
+        class View:
+            declared: Reader
+            supplied: Reader
+            conflicting: Reader
+            uncertain: Reader | Shadow
+            def __init__(self, injected: Reader, flag, supplied):
+                self.supplied = supplied
+                self.conflicting = Shadow()
+                self.port = injected
+                self.local = Reader()
+                self.typed: Reader = injected
+                self.variable = Reader()
+                self.mutable = Reader()
+                if flag:
+                    self.variable = Shadow()
+            def a(self): self.port.fetch()
+            def b(self): self.local.fetch()
+            def c(self): self.typed.fetch()
+            def d(self): self.declared.fetch()
+            def e(self): self.supplied.fetch()
+            def replace(self): self.mutable = Shadow()
+            def bad(self):
+                self.variable.fetch()
+                self.uncertain.fetch()
+                self.missing.fetch()
+                self.mutable.fetch()
+                self.conflicting.fetch()
+    """,
+    )
+    index = DependencyGraph.from_directory(services)
+    for name in "abcde":
+        assert calls(index, f"client.View.{name}") == {"services.Reader.fetch"}
+    assert not calls(index, "client.View.bad")
+
+
+def test_factory_chains_resolve_in_the_declaration_module(services):
+    write(
+        services,
+        "client.py",
+        """
+        from services import factory, Provider, Shadow as Reader
+        def direct(): factory().fetch()
+        def assigned():
+            item = factory()
+            item.fetch()
+        def chain(p: Provider): p.create().fetch()
+        def unknown(p: Provider): p.unknown().fetch()
+        def dynamic(p): getattr(p, "create")().fetch()
+        def mixed() -> Reader | Provider: pass
+        def ambiguous(): mixed().fetch()
+    """,
+    )
+    index = DependencyGraph.from_directory(services)
+    for name in ("direct", "assigned", "chain"):
+        targets = calls(index, f"client.{name}")
+        assert "services.Reader.fetch" in targets
+        assert "services.Shadow.fetch" not in targets
+    assert calls(index, "client.unknown") == {"services.Provider.unknown"}
+    assert not calls(index, "client.dynamic")
+    assert calls(index, "client.ambiguous") == {"client.mixed"}
+    write(
+        services,
+        "services.py",
+        (services / "services.py").read_text().replace('-> "Reader"', '-> "Shadow"'),
+    )
+    index.refresh()
+    assert "services.Shadow.fetch" in calls(index, "client.direct")
+    assert "services.Reader.fetch" not in calls(index, "client.direct")
+    assert_cold(index)
+
+
+def test_c3_diamond_and_inconsistent_orders(tmp_path):
+    write(
+        tmp_path,
+        "diamond.py",
+        """
+        class Root:
+            def render(self): pass
+            @classmethod
+            def label(cls): pass
+        class Left(Root): pass
+        class Right(Root):
+            def render(self): pass
+            @classmethod
+            def label(cls): pass
+        class Leaf(Left, Right):
+            def direct(self): self.render()
+            def parent(self): super().render()
+            def shadow(self, super): super().render()
+            @classmethod
+            def title(cls): cls.label()
+            @classmethod
+            def base_title(cls): super().label()
+        class Other(Right, Left): pass
+        class Impossible(Leaf, Other):
+            def ambiguous(self): self.render()
+        class Partial(External, Right):
+            def uncertain(self): super().render()
+    """,
+    )
+    index = DependencyGraph.from_directory(tmp_path)
+    for name in ("direct", "parent"):
+        assert calls(index, f"diamond.Leaf.{name}") == {"diamond.Right.render"}
+    for name in ("title", "base_title"):
+        assert calls(index, f"diamond.Leaf.{name}") == {"diamond.Right.label"}
+    assert not calls(index, "diamond.Impossible.ambiguous")
+    assert not calls(index, "diamond.Partial.uncertain")
+    assert not calls(index, "diamond.Leaf.shadow")
