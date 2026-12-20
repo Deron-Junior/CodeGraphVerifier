@@ -103,6 +103,92 @@ def test_overlapping_impacts_keep_shortest_distances(locator: HybridIssueLocator
     assert result == locator.locate(query, top_k=2)
 
 
+def test_lexical_backups_share_a_bounded_slice_with_call_paths(tmp_path: Path):
+    (tmp_path / "engine.py").write_text(
+        dedent('''
+            def adjust(n):
+                """Decimal precision drift."""
+                return n
+
+            def estimate(n):
+                """Decimal precision drift."""
+                return n
+
+            def measure(n):
+                """Decimal precision drift."""
+                return n
+
+            def normalize(n):
+                """Decimal precision."""
+                return n
+        ''').lstrip(),
+        encoding="utf-8",
+    )
+    (tmp_path / "archive.py").write_text(
+        'def adjust(n):\n    """Decimal."""\n    return -n\n\n'
+        "def exported():\n    from engine import adjust\n    return adjust\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "api.py").write_text(
+        "from engine import adjust\n\n"
+        "def wrapper(n):\n    return adjust(n)\n\n"
+        "def submit(n):\n    return wrapper(n)\n\n"
+        "def batch(n):\n    # " + "x" * 1500 + "\n    return submit(n)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_api.py").write_text(
+        "from api import batch\n\ndef test_result():\n    assert batch(7) == 7\n",
+        encoding="utf-8",
+    )
+    locator = HybridIssueLocator(tmp_path)
+    query = "decimal precision drift"
+    ranked = [s["name"] for s in locator.search(query)]
+    assert ranked[3:] == ["engine.normalize", "archive.adjust"]
+    plan = locator.plan(query, depth=3)
+    assert [s["name"] for s in plan.seeds] == ranked[:3]
+    assert plan.related_tests == ["test_api.test_result"]
+    assert plan.names[:8] == [
+        *ranked[:3],
+        "api.wrapper",
+        "test_api.test_result",
+        "engine.normalize",
+        "api.submit",
+        "archive.adjust",
+    ]
+    assert len(plan.names) == len(set(plan.names))
+    result = locator.locate(query, max_chars=800, depth=3)
+    code = result["code_slice"]
+    assert len(code) <= 800
+    assert "return -n" in code and "def normalize" in code
+    assert code.index("def wrapper") < code.index("def test_result") < code.index("return -n")
+    assert "def exported" not in code
+    assert "engine.normalize" not in {n["name"] for n in result["impact"]["nodes"]}
+
+
+def test_distant_lexical_match_is_reserved_once_despite_many_tests(tmp_path: Path):
+    (tmp_path / "ledger.py").write_text(
+        'def convert():\n    """Currency rounding."""\n    return 0\n\n'
+        "def wrap():\n    return convert()\n\n"
+        "def publish_currency():\n    return wrap()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_api.py").write_text(
+        "from ledger import publish_currency\n\n"
+        + "".join(f"def test_{i}():\n    assert publish_currency() == 0\n\n" for i in range(5)),
+        encoding="utf-8",
+    )
+    locator = HybridIssueLocator(tmp_path)
+    plan = locator.plan("currency rounding", top_k=1)
+    assert plan.names == [
+        "ledger.convert",
+        "ledger.wrap",
+        "test_api.test_0",
+        "ledger.publish_currency",
+        *plan.related_tests[1:],
+    ]
+    assert len(plan.related_tests) == 5
+
+
 def test_code_budget_counts_headers_and_unicode(locator: HybridIssueLocator):
     issue = "возврат средств"
     for limit in [0, 1, 25, 55, 80, 500]:
@@ -126,6 +212,8 @@ def test_no_spurious_seeds_and_invalid_options(locator: HybridIssueLocator, tmp_
         }
     with pytest.raises(ValueError, match="top_k"):
         locator.search("invoice", top_k=0)
+    with pytest.raises(ValueError, match="top_k"):
+        locator.locate("invoice", top_k=0)
     with pytest.raises(ValueError, match="max_chars"):
         locator.locate("invoice", max_chars=-1)
 

@@ -40,7 +40,15 @@ source budget and cannot earn credit on their own.
 | --- | --- | --- |
 | `text_grep` | Whole Python files by distinct matching query tokens, then total hits and module name. Matching uses the locator's identifier splitting and stop words. | All complete tests in the slice |
 | `lexical_only` | All positive BM25+ and TF-IDF symbol matches, in score order, without expansion | All complete tests in the slice |
-| `graph_hybrid` | The production locator's top three seeds, reverse dependencies through depth two and related tests at any call distance | Complete tests in the slice that the call-path selector recommends |
+| `graph_hybrid` | Three seeds, direct callers, reserved tests, then lexical matches interleaved with graph expansion | Complete tests in the slice that the call-path selector recommends |
+
+The graph method ranks once. Only the first three matches seed the depth-two
+impact graph. Direct callers need a `calls` edge. Up to three additional
+call-path tests follow, ordered by impact distance and qualified name. Tests
+beyond the depth limit sort after those inside it. The next three positive
+lexical matches alternate with remaining tests and more distant dependants,
+starting with a lexical match. Each symbol gets one slot. Functions that
+only import or enclose a seed come last unless independently ranked.
 
 The JSON contains one row per case, budget and method in `results`. Inspect
 `visible_tests` alongside `tests` to distinguish incidental text matches from
@@ -56,6 +64,15 @@ cases and reports `ceil(avg_chars / 4)` as an approximate token count.
 
 The [published run](../README.md#fixed-budget-benchmark) used Python 3.12.16,
 NetworkX 3.7, rank-bm25 0.2.2, scikit-learn 1.10.0 and NumPy 2.5.5.
+
+Compared with the previous ordering at `fd188e1`, the graph slices included
+more source. All synthetic recall and precision scores stayed the same.
+
+| Character cap | Test recall before | Test recall after | Mean chars before | Mean chars after |
+| ---: | ---: | ---: | ---: | ---: |
+| 2000 | 80.0% | 80.0% | 1065.6 | 1118.4 |
+| 4000 | 84.0% | 84.0% | 1465.6 | 1518.4 |
+| 8000 | 100.0% | 100.0% | 1847.8 | 1900.6 |
 
 ## Historical bugs
 
@@ -117,22 +134,23 @@ The local Python 3.12.16 run used three reconstructed reports from one
 CodeGraphVerifier commit pair, `8200dab` to `0080a5f`. All three tests failed
 on the parent and passed on the fix. No LLM ran. Since there was one repository,
 its means equal the aggregate over all 27 slices. Mean cold time to construct
-the shared graph and lexical index was **99.8 ms** per task, excluding Git
+the shared graph and lexical index was **102.5 ms** per task, excluding Git
 export. Warm times cover ranking and rendering on that index, excluding scoring
 and test execution. Timings vary with hardware and load.
 
 | Token cap | Method | Recall@5 | Test recall | Mean warm query | Mean estimated tokens |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 500 | `text_grep` | 0.0% | 0.0% | 10.4 ms | 500.0 |
+| 500 | `text_grep` | 0.0% | 0.0% | 10.5 ms | 500.0 |
 | 500 | `lexical_only` | 22.2% | 0.0% | 1.3 ms | 500.0 |
 | 500 | `graph_hybrid` | 22.2% | 0.0% | 3.8 ms | 500.0 |
 | 1000 | `text_grep` | 0.0% | 0.0% | 10.3 ms | 1000.0 |
 | 1000 | `lexical_only` | 33.3% | 0.0% | 1.3 ms | 1000.0 |
 | 1000 | `graph_hybrid` | 33.3% | 0.0% | 3.4 ms | 1000.0 |
-| 2000 | `text_grep` | 0.0% | 0.0% | 10.3 ms | 2000.0 |
+| 2000 | `text_grep` | 0.0% | 0.0% | 10.2 ms | 2000.0 |
 | 2000 | `lexical_only` | 44.4% | 0.0% | 1.5 ms | 1769.7 |
-| 2000 | `graph_hybrid` | 33.3% | 0.0% | 3.6 ms | 1999.0 |
+| 2000 | `graph_hybrid` | 33.3% | 0.0% | 3.8 ms | 1999.7 |
 
+Graph Recall@5 stayed at 22.2%, 33.3% and 33.3% after interleaving.
 All three tests were introduced in the fix, so this sample cannot distinguish
 test selectors. The fixture in pytest also includes a searchable failing test.
 Manual review of the historical misses found three patterns.
@@ -141,8 +159,14 @@ Manual review of the historical misses found three patterns.
   `Resolver.resolve` at 500 tokens and found all three labels at 1000.
 - `cgv-parameters` missed both labels throughout. At 2000 tokens the two
   symbol rankers returned parameter extraction helpers ahead of name resolution.
-- `cgv-fields` accounted for the difference at 2000 tokens. Only lexical search
-  placed `Resolver.resolve` fifth. Neither ranker found the two assignment helpers.
+- On `cgv-fields` at 2000 tokens, `_Visitor._definition` and `_node_ids`
+  replaced two distant dependants in the graph's first five results. These
+  methods rank fourth and fifth in raw search. `Resolver.resolve` ranks sixth.
+  The first seed is a test, so lexical scoring skips it and credits
+  `Resolver.resolve` in fifth place. The graph slice also includes the direct
+  caller `HybridIssueLocator.slice_sources`. It fills one of the five slots,
+  and only a prefix of `Resolver.resolve` fits. Neither strategy retrieved
+  the two assignment helpers in its first five results.
 
 ### Evaluating supplied patches
 

@@ -94,11 +94,12 @@ assert len(result["code_slice"]) <= 4000
 3. **Expand.** The locator merges reverse dependencies using the shortest
    distance from any seed. It collects related tests along call paths even
    beyond the impact depth.
-4. **Read.** The slice starts with the highest-ranked definitions, followed by
-   callers and tests where space permits. The character budget includes source
-   headers and separators. The final snippet may be cut short. Graph metadata,
-   seed scores and test names are returned separately. Use `max_chars=0` for
-   metadata alone.
+4. **Read.** The slice starts with the seeds, their direct callers and up to
+   `top_k` additional related tests. The next `top_k` lexical matches alternate
+   with remaining tests and more distant dependants. Only seeds drive expansion.
+   The character budget includes headers and separators. The final snippet
+   may be cut short. Graph metadata, seed scores and test names are returned
+   separately. Use `max_chars=0` for metadata alone.
 
 Retrieval runs locally with `rank-bm25` and scikit-learn. It downloads no model
 weights and uses no embedding API. Queries need some vocabulary in common with
@@ -297,18 +298,19 @@ per slice, using four characters per token.
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 2000 | `text_grep` | 54.2% | 48.3% | 40.0% | 16.7% | 875.0 | 219 |
 | 2000 | `lexical_only` | 45.2% | 37.6% | 20.0% | 6.7% | 530.0 | 133 |
-| 2000 | `graph_hybrid` | 90.9% | 86.7% | 80.0% | 46.7% | 1065.6 | 267 |
+| 2000 | `graph_hybrid` | 90.9% | 86.7% | 80.0% | 46.7% | 1118.4 | 280 |
 | 4000 | `text_grep` | 63.3% | 52.1% | 40.0% | 16.7% | 1161.2 | 291 |
 | 4000 | `lexical_only` | 45.2% | 37.6% | 20.0% | 6.7% | 530.0 | 133 |
-| 4000 | `graph_hybrid` | 100.0% | 93.3% | 84.0% | 66.7% | 1465.6 | 367 |
+| 4000 | `graph_hybrid` | 100.0% | 93.3% | 84.0% | 66.7% | 1518.4 | 380 |
 | 8000 | `text_grep` | 63.3% | 52.1% | 40.0% | 16.7% | 1161.2 | 291 |
 | 8000 | `lexical_only` | 45.2% | 37.6% | 20.0% | 6.7% | 530.0 | 133 |
-| 8000 | `graph_hybrid` | 100.0% | 100.0% | 100.0% | 66.7% | 1847.8 | 462 |
+| 8000 | `graph_hybrid` | 100.0% | 100.0% | 100.0% | 66.7% | 1900.6 | 476 |
 
 Only complete test definitions in the slice are eligible. The graph method
-also requires a call path to a seed. Larger budgets improved test recall in
-one project where ten reports share a broken duration calculation. This small
-synthetic run measures retrieval only. See [cases and scoring](benchmarks/README.md).
+also requires a call path to a seed. Interleaving lexical matches increased
+mean graph slice size by 52.8 characters at each cap. Test recall stayed at
+80%, 84% and 100%. This small synthetic run measures retrieval only.
+See [cases and scoring](benchmarks/README.md).
 
 ## Historical bugs
 
@@ -331,6 +333,12 @@ including headers and separators. The table shows mean reference-symbol recall a
 | 500 | 0.0% | 22.2% | 22.2% |
 | 1000 | 0.0% | 33.3% | 33.3% |
 | 2000 | 0.0% | 44.4% | 33.3% |
+
+Graph Recall@5 was unchanged at all three caps. At 2000 tokens on `cgv-fields`,
+the fourth and fifth lexical matches now fit in the graph's first five complete
+non-test definitions. The reference method `Resolver.resolve` ranked sixth in
+raw search. A direct caller took one slot in the graph slice and the budget
+cut off the method before its end.
 
 All three tests first appeared in the fix, so test selection recall was 0%
 for every method. A separate replay of the known analyzer patch passed the

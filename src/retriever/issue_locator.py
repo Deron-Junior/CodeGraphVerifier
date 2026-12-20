@@ -3,6 +3,7 @@
 import re
 import tokenize
 from dataclasses import dataclass
+from itertools import zip_longest
 from pathlib import Path
 from typing import TypedDict
 
@@ -154,7 +155,9 @@ class HybridIssueLocator:
 
     def plan(self, issue_description: str, *, top_k: int = 3, depth: int = 2) -> RetrievalPlan:
         """Expand ranked seeds once so several budgets can reuse the same ordering."""
-        seeds = self.search(issue_description, top_k)
+        # Rank once. Only the first top_k matches drive graph expansion.
+        matches = self.search(issue_description, top_k * 2)
+        seeds = matches[:top_k]
         distances: dict[str, int] = {}
         tests: set[str] = set()
         for seed in seeds:
@@ -167,13 +170,38 @@ class HybridIssueLocator:
         nx.set_node_attributes(graph, distances, "distance")
         impact = describe_impact(self.index, graph)
         names = [seed["name"] for seed in seeds]
-        names.extend(
-            node["name"]
-            for node in impact["nodes"]
-            if node["distance"] and node["kind"] in {"function", "method"}
+        callers = {
+            source for source, _, kind in graph.in_edges(names, keys=True) if kind == "calls"
+        }
+        distant, references = [], []
+        for node in impact["nodes"]:
+            name = node["name"]
+            if not node["distance"] or node["kind"] not in {"function", "method"}:
+                continue
+            if name in callers:
+                names.append(name)
+            elif name in tests:
+                continue  # Ordered separately, including tests beyond the impact depth.
+            elif node["distance"] == 1:
+                # Importing or enclosing a seed is not a direct call.
+                references.append(name)
+            else:
+                distant.append(name)
+
+        # Bound the test prefix so a large suite cannot crowd out lexical matches.
+        related = sorted(
+            tests.difference(names), key=lambda n: (distances.get(n, depth + 1), n)
         )
-        names.extend(sorted(tests))
-        return RetrievalPlan(seeds, impact, sorted(tests), list(dict.fromkeys(names)))
+        names.extend(related[:top_k])
+        reserved = set(names)
+        lexical = [s["name"] for s in matches[top_k:] if s["name"] not in reserved]
+        # A match present in both queues gets its lexical slot only.
+        promoted = set(lexical)
+        expansion = (n for n in related[top_k:] + distant if n not in promoted)
+        for pair in zip_longest(lexical, expansion):
+            names.extend(n for n in pair if n is not None)
+        names.extend(n for n in references if n not in promoted)
+        return RetrievalPlan(seeds, impact, sorted(tests), names)
 
     def slice_sources(self, names: list[str], budget: int) -> list[SourceChunk]:
         """Prefer seed definitions, avoid overlapping ranges and count headers in the budget."""
