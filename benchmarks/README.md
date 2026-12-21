@@ -51,8 +51,14 @@ The impact graph retains its original reverse distances.
 Local callees with one leading underscore follow the seeds immediately.
 Direct callers come next, followed by up to three additional tests.
 Tests reaching a seed take precedence over those reaching only a helper.
-Within each group, tests sort by impact distance and name, with tests beyond
-the depth limit last. The next slots rotate between public local callees, the next
+Within each group, tests sort by impact distance, with tests beyond the
+depth limit last. At equal distance, higher BM25+ and TF-IDF hybrid scores
+win, then qualified names break ties. The locator reuses unrounded scores
+from the seed query, including matches outside the lexical shortlist.
+Direct callers keep their slots. Only tests within those slots exchange
+places according to score. The full `related_tests` list stays alphabetical.
+
+The next slots rotate between public local callees, the next
 three lexical matches and remaining tests or more distant dependants.
 Within each callee group, lexical rank breaks ties before qualified name.
 Each symbol gets one slot. Functions that only import or
@@ -73,7 +79,7 @@ cases and reports `ceil(avg_chars / 4)` as an approximate token count.
 The [published run](../README.md#fixed-budget-benchmark) used Python 3.12.16,
 NetworkX 3.7, rank-bm25 0.2.2, scikit-learn 1.10.0 and NumPy 2.5.5.
 
-Compared with `ae65a1e`, inferring context manager targets left the synthetic JSON
+Compared with `109c1fc`, ranking reachable tests by issue relevance left the synthetic JSON
 unchanged across all five projects, three budgets and three strategies.
 
 | Character cap | Test recall before | Test recall after | Mean chars before | Mean chars after |
@@ -142,23 +148,23 @@ The local Python 3.12.16 run used three reconstructed reports from one
 CodeGraphVerifier commit pair, `8200dab` to `0080a5f`. All three tests failed
 on the parent and passed on the fix. No LLM ran. Since there was one repository,
 its means equal the aggregate over all 27 slices. Mean cold time to construct
-the shared graph and lexical index was **118.9 ms** per task, excluding Git
+the shared graph and lexical index was **150.3 ms** per task, excluding Git
 export. Warm times cover ranking and rendering on that index, excluding scoring
 and test execution. Timings vary with hardware and load.
 
 | Token cap | Method | Recall@5 | Test recall | Mean warm query | Mean estimated tokens |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 500 | `text_grep` | 0.0% | 0.0% | 11.29 ms | 500.0 |
-| 500 | `lexical_only` | 22.2% | 0.0% | 1.60 ms | 500.0 |
-| 500 | `graph_hybrid` | 22.2% | 0.0% | 5.06 ms | 500.0 |
-| 1000 | `text_grep` | 0.0% | 0.0% | 10.76 ms | 1000.0 |
-| 1000 | `lexical_only` | 33.3% | 0.0% | 1.49 ms | 1000.0 |
-| 1000 | `graph_hybrid` | 33.3% | 0.0% | 4.95 ms | 1000.0 |
-| 2000 | `text_grep` | 0.0% | 0.0% | 11.02 ms | 2000.0 |
-| 2000 | `lexical_only` | 44.4% | 0.0% | 1.86 ms | 1769.7 |
-| 2000 | `graph_hybrid` | 33.3% | 0.0% | 5.26 ms | 1999.7 |
+| 500 | `text_grep` | 0.0% | 0.0% | 14.61 ms | 500.0 |
+| 500 | `lexical_only` | 22.2% | 0.0% | 1.80 ms | 500.0 |
+| 500 | `graph_hybrid` | 22.2% | 0.0% | 6.47 ms | 500.0 |
+| 1000 | `text_grep` | 0.0% | 0.0% | 14.71 ms | 1000.0 |
+| 1000 | `lexical_only` | 33.3% | 0.0% | 2.33 ms | 1000.0 |
+| 1000 | `graph_hybrid` | 33.3% | 0.0% | 6.62 ms | 1000.0 |
+| 2000 | `text_grep` | 0.0% | 0.0% | 14.83 ms | 2000.0 |
+| 2000 | `lexical_only` | 44.4% | 0.0% | 2.50 ms | 1769.7 |
+| 2000 | `graph_hybrid` | 33.3% | 0.0% | 6.75 ms | 1999.7 |
 
-Graph Recall@5 stayed at 22.2%, 33.3% and 33.3% after adding context manager support.
+Graph Recall@5 stayed at 22.2%, 33.3% and 33.3% after reranking tests.
 All three tests were introduced in the fix, so this sample cannot distinguish
 test selectors. The fixture in pytest also includes a searchable failing test.
 Manual review of the historical misses found three patterns.
@@ -292,43 +298,44 @@ with TemporaryDirectory() as tmp:
 
 One repository contributed two equally weighted tasks. The repository and
 aggregate means therefore coincide. The existing-test column covers only
-the document ID task. Cold indexing averaged 163.0 ms per task. The source
+the document ID task. Cold indexing averaged 210.8 ms per task. The source
 cap includes headers and separators at four characters per estimated token.
 
 | Budget | Method | Recall@5 | Existing test recall | Warm query | Mean estimated tokens |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 500 | `text_grep` | 0% | 0% | 14.13 ms | 500 |
-| 500 | `lexical_only` | 50% | 0% | 2.79 ms | 500 |
-| 500 | `graph_hybrid` | 50% | 0% | 6.36 ms | 500 |
-| 1000 | `text_grep` | 0% | 0% | 15.17 ms | 1000 |
-| 1000 | `lexical_only` | 50% | 0% | 2.36 ms | 1000 |
-| 1000 | `graph_hybrid` | 50% | 0% | 5.94 ms | 1000 |
-| 2000 | `text_grep` | 0% | 0% | 14.55 ms | 2000 |
-| 2000 | `lexical_only` | 50% | 0% | 3.09 ms | 2000 |
-| 2000 | `graph_hybrid` | **100%** | **16.7%** | 6.28 ms | 1892.0 |
+| 500 | `text_grep` | 0% | 0% | 17.37 ms | 500 |
+| 500 | `lexical_only` | 50% | 0% | 3.59 ms | 500 |
+| 500 | `graph_hybrid` | 50% | 0% | 8.82 ms | 500 |
+| 1000 | `text_grep` | 0% | 0% | 17.76 ms | 1000 |
+| 1000 | `lexical_only` | 50% | 0% | 3.44 ms | 1000 |
+| 1000 | `graph_hybrid` | 50% | 0% | 6.90 ms | 1000 |
+| 2000 | `text_grep` | 0% | 0% | 17.80 ms | 2000 |
+| 2000 | `lexical_only` | 50% | 0% | 3.84 ms | 2000 |
+| 2000 | `graph_hybrid` | **100%** | **0%** | 8.83 ms | 1892.0 |
 
 Both symbol rankers found `Query.matches` and `Query.search` at every budget.
 On the document ID parent, the diagnostic printed **`38 6 6`**.
-At `ae65a1e`, `find_related_tests("tinydb.table.Table._update_table")`
-returned 30 tests including five failures. The new graph reaches all six.
-In `test_doc_ids_json`, `TinyDB.__enter__` returns `self`, so the resolver
-infers the type of `_db` in `with TinyDB(path) as _db`. It can then follow
-delegated calls such as `_db.insert_multiple(...)` to `Table._update_table`.
+As at `109c1fc`, all six failures are among the 38 tests that reach
+`Table._update_table`. All 18 top-five lists matched the previous run.
+At 2000 tokens the helper still ranked fifth and mean graph Recall@5
+stayed at **100%**. It was 50% at both smaller budgets.
 
-Only complete test definitions in the slice count. The three seeds alone
-cost 4037 characters. At 2000 estimated tokens the graph selected three tests,
-including one failure, `test_cutom_mapping_type_with_json` (upstream spelling).
-The 8000-character slice ended partway through `test_delete`. The next
-chunk, `test_doc_ids_json`, ends at character 9127 including headers and
-separators.
-Existing test recall remained **1/6 (16.7%)**. The CLI reports
-**8.3%** mean test recall across both tasks because the regex test first
-appeared in the fix. All other method and budget combinations scored zero.
+**Existing test recall fell from 1/6 (16.7%) to 0/6 at 2000 tokens.**
+The mean across both tasks fell from 8.3% to 0%. The regex regression first
+appeared in the fix. All other method and budget combinations stayed at zero.
 
-All 18 code slices, top-five lists and selected test sets matched `ae65a1e`.
-At 2000 tokens, `Table._update_table` still ranked fifth among complete
-non-test definitions. Mean graph Recall@5 stayed at **100%** at this budget
-and 50% at both smaller budgets. Timings are single local measurements.
+The document ID slice had 17 direct test callers competing for space after
+the seeds and private helper. All six failures scored zero. For example, the
+tokenizer splits `IDs` in the issue into `i` and `ds`, while `test_remove_ids`
+contains `ids`. The passing `test_lastid_after_open` matched only `after`
+and moved to the first direct test slot with a score of 0.468644.
+
+The 8000-character slice included three complete passing tests. It cut off
+`test_cutom_mapping_type_with_json` (upstream spelling) 18 characters before
+the end. A separate boundary check counted it at 8018 characters and excluded
+it at 8017. Restoring alphabetical order only in direct test slots recovered
+that failure at 8000 characters. The table uses the original budgets and the
+new ranking throughout. Timings are single local measurements.
 
 The [control exporter](tinydb_controls.py) takes only the upstream diff under
 `tinydb/`. It uses one unpaired `graph_hybrid` slot per task at 2000 tokens

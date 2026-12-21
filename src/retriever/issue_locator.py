@@ -114,12 +114,17 @@ class HybridIssueLocator:
 
     def search(self, issue_description: str, top_k: int = 5) -> list[Seed]:
         """Rank matching symbols by equally weighted, peak-normalized lexical scores."""
+        matches, _ = self._rank(issue_description, top_k)
+        return matches
+
+    def _rank(self, issue_description: str, top_k: int) -> tuple[list[Seed], dict[str, float]]:
+        """Return the public shortlist and unrounded scores for every positive match."""
         if self._snapshot is not self.index.graph:
             self._fit()  # A shared graph may have been refreshed by another caller.
         if top_k < 1:
             raise ValueError("top_k must be positive")
         if self._bm25 is None:
-            return []
+            return [], {}
         # BM25 scans the corpus once per term. Discard unknown words from long reports.
         terms = [
             term
@@ -127,16 +132,16 @@ class HybridIssueLocator:
             if term in self._vectorizer.vocabulary_
         ]
         if not terms:
-            return []
+            return [], {}
         query = self._vectorizer.transform([" ".join(terms)])
         # Both operands have unit L2 norm, so this sparse dot product is cosine similarity.
         cosine = (self._matrix @ query.T).toarray().ravel()
         bm25 = self._bm25.get_scores(terms)
         scores = 0.5 * (bm25 / bm25.max() + cosine / cosine.max())
-        ranked = sorted(scores.nonzero()[0], key=lambda i: (-scores[i], self.names[i]))
-        return [
-            Seed(name=self.names[i], score=round(float(scores[i]), 6)) for i in ranked[:top_k]
-        ]
+        by_name = {self.names[i]: float(scores[i]) for i in scores.nonzero()[0]}
+        ranked = sorted(by_name, key=lambda n: (-by_name[n], n))
+        matches = [Seed(name=n, score=round(by_name[n], 6)) for n in ranked[:top_k]]
+        return matches, by_name
 
     def locate(
         self, issue_description: str, max_chars: int = 8000, *, top_k: int = 3, depth: int = 2
@@ -173,7 +178,7 @@ class HybridIssueLocator:
     def plan(self, issue_description: str, *, top_k: int = 3, depth: int = 2) -> RetrievalPlan:
         """Expand ranked seeds once so several budgets can reuse the same ordering."""
         # Rank once. Only the first top_k matches drive graph expansion.
-        matches = self.search(issue_description, top_k * 2)
+        matches, scores = self._rank(issue_description, top_k * 2)
         seeds = matches[:top_k]
         distances: dict[str, int] = {}
         tests: set[str] = set()
@@ -205,6 +210,13 @@ class HybridIssueLocator:
             return ranks.get(name, top_k), name
 
         names.extend(sorted(private, key=callee_rank))
+        ranked_tests = sorted(
+            all_tests.difference(names),
+            key=lambda n: (n not in tests, distances.get(n, depth + 1), -scores.get(n, 0.0), n),
+        )
+        # Reorder only test slots among direct callers. Other callers keep their positions.
+        direct_tests = (n for n in ranked_tests if n in callers)
+        related = [n for n in ranked_tests if n not in callers]
         distant, references = [], []
         for node in impact["nodes"]:
             name = node["name"]
@@ -213,7 +225,7 @@ class HybridIssueLocator:
             if name in private:
                 continue  # A recursive helper can also be a caller.
             if name in callers:
-                names.append(name)
+                names.append(next(direct_tests) if name in all_tests else name)
             elif name in all_tests:
                 continue  # Ordered separately, including tests beyond the impact depth.
             elif node["distance"] == 1:
@@ -223,10 +235,6 @@ class HybridIssueLocator:
                 distant.append(name)
 
         # Bound the test prefix so a large suite cannot crowd out lexical matches.
-        related = sorted(
-            all_tests.difference(names),
-            key=lambda n: (n not in tests, distances.get(n, depth + 1), n),
-        )
         names.extend(related[:top_k])
         reserved = set(names)
         callees = sorted(public - reserved, key=callee_rank)

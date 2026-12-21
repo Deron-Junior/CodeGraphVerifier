@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from textwrap import dedent
+from unittest.mock import patch
 
 import pytest
 
@@ -187,6 +188,92 @@ def test_distant_lexical_match_is_reserved_once_despite_many_tests(tmp_path: Pat
         *plan.related_tests[1:],
     ]
     assert len(plan.related_tests) == 5
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_reachable_tests_use_full_issue_scores_within_a_distance(tmp_path: Path, direct):
+    wrapper = "" if direct else "\ndef check():\n    return validate_credential()\n"
+    entry = "validate_credential" if direct else "check"
+    (tmp_path / "auth.py").write_text(
+        'def validate_credential():\n    """Validate credential token expiry."""\n'
+        "    return True\n" + wrapper,
+        encoding="utf-8",
+    )
+    (tmp_path / "test_api.py").write_text(
+        f"from auth import {entry}\n\n"
+        f"def test_alpha_unrelated():\n    assert {entry}()\n\n"
+        f"def test_beta_other():\n    assert {entry}()\n\n"
+        f"def test_zeta_token_expiry():\n    assert {entry}()\n\n"
+        "def test_credential_token_expiry():\n    assert True\n",
+        encoding="utf-8",
+    )
+    locator = HybridIssueLocator(tmp_path)
+    issue = "Validate credential token expiry"
+    seed = "auth.validate_credential"
+    relevant = "test_api.test_zeta_token_expiry"
+    unrelated = "test_api.test_credential_token_expiry"
+    # The reachable match falls outside both the seed and lexical backup slots.
+    assert [s["name"] for s in locator.search(issue)] == [seed, unrelated, relevant]
+    with (
+        patch.object(locator._bm25, "get_scores", wraps=locator._bm25.get_scores) as bm25,
+        patch.object(
+            locator._vectorizer, "transform", wraps=locator._vectorizer.transform
+        ) as tfidf,
+    ):
+        plan = locator.plan(issue, top_k=1)
+    bm25.assert_called_once()
+    tfidf.assert_called_once()
+    assert plan.related_tests == [
+        "test_api.test_alpha_unrelated",
+        "test_api.test_beta_other",
+        relevant,
+    ]
+    assert unrelated not in plan.related_tests
+    prefix = [seed] if direct else [seed, "auth.check"]
+    assert plan.names[: len(prefix) + 1] == [*prefix, relevant]
+    assert plan.names.index("test_api.test_alpha_unrelated") < plan.names.index(
+        "test_api.test_beta_other"
+    )
+    budget = 250 if direct else 310
+    result = locator.locate(issue, max_chars=budget, top_k=1)
+    assert result["related_tests"] == plan.related_tests
+    code = result["code_slice"]
+    assert len(code) <= budget
+    assert f"def test_zeta_token_expiry():\n    assert {entry}()" in code
+    assert "def test_alpha" not in code
+    assert "def test_credential" not in code
+
+
+def test_relevance_cannot_override_distance_or_helper_priority(tmp_path: Path):
+    (tmp_path / "checkout.py").write_text(
+        dedent('''
+            def validate_credential():
+                """Validate credential token expiry."""
+                return _verify()
+            def _verify(): return True
+            def validate_token_expiry(): return False
+            def submit(): return validate_credential()
+            def batch(): return submit()
+            def test_plain(): assert submit()
+            def test_token(): assert batch()
+            def test_token_expiry(): assert _verify()
+        ''').lstrip(),
+        encoding="utf-8",
+    )
+    locator = HybridIssueLocator(tmp_path)
+    issue = "Validate credential token expiry"
+    plan = locator.plan(issue, top_k=1, depth=3)
+    assert plan.seeds[0]["name"] == "checkout.validate_credential"
+    assert plan.names[:3] == [
+        "checkout.validate_credential",
+        "checkout._verify",
+        "checkout.submit",
+    ]
+    assert [n for n in plan.names if n in plan.related_tests] == [
+        "checkout.test_plain",
+        "checkout.test_token",
+        "checkout.test_token_expiry",
+    ]
 
 
 def test_private_callee_and_sibling_test_survive_a_small_budget(tmp_path: Path):
