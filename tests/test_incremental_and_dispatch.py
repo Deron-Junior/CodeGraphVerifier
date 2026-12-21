@@ -388,3 +388,198 @@ def test_c3_diamond_and_inconsistent_orders(tmp_path):
     assert not calls(index, "diamond.Impossible.ambiguous")
     assert not calls(index, "diamond.Partial.uncertain")
     assert not calls(index, "diamond.Leaf.shadow")
+
+
+def test_typed_delegate_connects_tests_and_respects_facade_mro(tmp_path, parsed):
+    root = tmp_path / "repo"
+    cache = tmp_path / "cache"
+    write(
+        root,
+        "storage.py",
+        """
+        class Backend:
+            def apply(self): self._commit()
+            def _commit(self): pass
+            def reset(self): pass
+            def status(self): pass
+            def __len__(self): return 1
+        class Other:
+            def apply(self): pass
+        """,
+    )
+    facade = write(
+        root,
+        "api.py",
+        '''
+        from storage import Backend, Other
+        class Base:
+            def status(self): pass
+        class Facade(Base):
+            def __init__(self):
+                self._backend = Backend()
+            def __getattr__(self, name):
+                """Forward missing names."""
+                return getattr(self._backend, name)
+            def reset(self): pass
+        ''',
+    )
+    write(
+        root,
+        "test_api.py",
+        """
+        from api import Facade
+        def test_write(facade: Facade): facade.apply()
+        def test_local(facade: Facade):
+            facade.reset()
+            facade.status()
+        def test_unknown(facade: Facade):
+            Facade.apply()
+            facade.__len__()
+            facade.missing()
+        """,
+    )
+    index = DependencyGraph.from_directory(root, cache_dir=cache)
+    assert calls(index, "test_api.test_write") == {"storage.Backend.apply"}
+    assert calls(index, "test_api.test_local") == {"api.Facade.reset", "api.Base.status"}
+    assert not calls(index, "test_api.test_unknown")
+    assert index.find_related_tests("storage.Backend._commit") == ["test_api.test_write"]
+    impact = index.get_impact_subgraph("storage.Backend._commit", 2)
+    assert impact.nodes["test_api.test_write"]["distance"] == 2
+    parsed.clear()
+    warm = DependencyGraph.from_directory(root, cache_dir=cache)
+    assert not parsed
+    assert nx.utils.graphs_equal(index.graph, warm.graph)
+    facade.write_bytes(facade.read_bytes().replace(b"Backend()", b"Other()"))
+    assert warm.refresh()
+    assert calls(warm, "test_api.test_write") == {"storage.Other.apply"}
+    assert warm.find_related_tests("storage.Backend._commit") == []
+    assert_cold(warm)
+
+
+def test_delegation_follows_factory_return_type_and_delegate_c3(tmp_path):
+    write(
+        tmp_path,
+        "services.py",
+        """
+        class Root:
+            def apply(self): pass
+        class Left(Root): pass
+        class Right(Root):
+            def apply(self): pass
+        class Backend(Left, Right): pass
+        class Proxy:
+            default = "primary"
+            def service(self, key) -> "Backend": return Backend()
+            def __getattr__(self, key):
+                return getattr(self.service(self.default), key)
+        class Child(Proxy):
+            def service(self, key) -> Root: return Root()
+        class Unknown(Proxy):
+            def service(self, key) -> Backend | Root: pass
+        class Simple:
+            def service(self) -> Backend: return Backend()
+            def __getattr__(self, key): return getattr(self.service(), key)
+        class Unannotated(Simple):
+            def service(self): return Backend()
+        def test_main(proxy: Proxy): proxy.apply()
+        def test_child(proxy: Child): proxy.apply()
+        def test_unknown(proxy: Unknown): proxy.apply()
+        def test_simple(proxy: Simple): proxy.apply()
+        def test_untyped(proxy: Unannotated): proxy.apply()
+        """,
+    )
+    index = DependencyGraph.from_directory(tmp_path)
+    assert calls(index, "services.test_main") == {"services.Right.apply"}
+    assert calls(index, "services.test_child") == {"services.Root.apply"}
+    assert not calls(index, "services.test_unknown")
+    assert calls(index, "services.test_simple") == {"services.Right.apply"}
+    assert not calls(index, "services.test_untyped")
+
+
+def test_delegation_rejects_dynamic_conflicting_and_masked_targets(services):
+    write(
+        services,
+        "client.py",
+        """
+        from services import Reader, Shadow
+        class Valid:
+            backend: Reader
+            def __getattr__(self, key): return getattr(self.backend, key)
+        class Computed:
+            def __getattr__(self, key): return getattr(registry[key], key)
+        class Mixed:
+            def __init__(self, flag):
+                self.backend = Reader()
+                if flag: self.backend = Shadow()
+            def __getattr__(self, key): return getattr(self.backend, key)
+        class Mutable(Valid):
+            def replace(self): self.backend = Shadow()
+        class Conditional(Valid):
+            def __getattr__(self, key):
+                if key == 'fetch': raise AttributeError
+                return getattr(self.backend, key)
+        class Renamed(Valid):
+            def __getattr__(self, key): return getattr(self.backend, "other")
+        class Masked(Valid):
+            fetch = None
+        class Opaque(Valid):
+            def __getattribute__(self, key): return registry[key]
+        class DynamicReader(Reader):
+            def __getattribute__(self, key): return registry[key]
+        class DynamicTarget(Valid):
+            backend: DynamicReader
+        class Partial(Valid, External): pass
+        def good(x: Valid): x.fetch()
+        def bad(a: Computed, b: Mixed, c: Mutable, d: Conditional, e: Renamed,
+                f: Masked, g: Opaque, h: Partial, i: DynamicTarget):
+            a.fetch()
+            b.fetch()
+            c.fetch()
+            d.fetch()
+            e.fetch()
+            f.fetch()
+            g.fetch()
+            h.fetch()
+            i.fetch()
+        """,
+    )
+    write(
+        services,
+        "shadow.py",
+        """
+        from services import Reader
+        def getattr(obj, name): return None
+        class Proxy:
+            backend: Reader
+            def __getattr__(self, key): return getattr(self.backend, key)
+        def bad(x: Proxy): x.fetch()
+        """,
+    )
+    index = DependencyGraph.from_directory(services)
+    assert calls(index, "client.good") == {"services.Reader.fetch"}
+    assert not calls(index, "client.bad")
+    assert not calls(index, "shadow.bad")
+
+
+def test_delegation_cycles_terminate_at_a_real_method_or_a_miss(tmp_path):
+    write(
+        tmp_path,
+        "proxy.py",
+        """
+        class A:
+            target: "B"
+            def __getattr__(self, name): return getattr(self.target, name)
+        class B:
+            target: A
+            def __getattr__(self, name): return getattr(self.target, name)
+            def save(self): pass
+        class Unrelated:
+            def missing(self): pass
+        def test_cycle(a: A):
+            a.save()
+            a.missing()
+        """,
+    )
+    index = DependencyGraph.from_directory(tmp_path)
+    assert calls(index, "proxy.test_cycle") == {"proxy.B.save"}
+    assert not index.find_related_tests("proxy.Unrelated.missing")

@@ -65,6 +65,12 @@ class Binding:
     value: str | None
 
 
+@dataclass(frozen=True)
+class Delegation:
+    attribute: str
+    via_method: bool
+
+
 @dataclass
 class Symbol:
     name: str
@@ -83,6 +89,7 @@ class Symbol:
     calls: list[Call] = field(default_factory=list)
     bindings: dict[str, list[Binding]] = field(default_factory=dict)
     docstring: str = ""
+    delegation: Delegation | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +146,32 @@ def _chain(node: ast.expr) -> str | None:
 
 def _source(node: ast.AST | None) -> str | None:
     return ast.unparse(node) if node is not None else None
+
+
+def _delegation(node: Function) -> Delegation | None:
+    """Recognize only a direct, unconditional forwarding of the requested name."""
+    if node.decorator_list or isinstance(node, ast.AsyncFunctionDef):
+        return None
+    args = node.args
+    positional = args.posonlyargs + args.args
+    if len(positional) != 2 or args.vararg or args.kwarg or args.kwonlyargs:
+        return None
+    body = node.body[1:] if ast.get_docstring(node) is not None else node.body
+    if len(body) != 1 or not isinstance(body[0], ast.Return):
+        return None
+    match body[0].value:
+        case ast.Call(
+            func=ast.Name(id="getattr"), args=[receiver, ast.Name(id=key)], keywords=[]
+        ) if key == positional[1].arg:
+            via_method = isinstance(receiver, ast.Call)
+            member = receiver.func if via_method else receiver
+            if (
+                isinstance(member, ast.Attribute)
+                and isinstance(member.value, ast.Name)
+                and member.value.id == positional[0].arg
+            ):
+                return Delegation(member.attr, via_method)
+    return None
 
 
 def _parameters(args: ast.arguments) -> tuple[Parameter, ...]:
@@ -203,6 +236,8 @@ class _Visitor(ast.NodeVisitor):
         symbol.parameters = _parameters(node.args)
         symbol.returns = _source(node.returns)
         symbol.is_async = isinstance(node, ast.AsyncFunctionDef)
+        if kind == "method" and node.name == "__getattr__" and symbol.name not in self.symbols:
+            symbol.delegation = _delegation(node)
         # Defaults are evaluated where the function is defined.
         for default in [*node.args.defaults, *node.args.kw_defaults]:
             if default is not None:

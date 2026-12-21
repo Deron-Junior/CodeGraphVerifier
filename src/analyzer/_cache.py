@@ -10,7 +10,7 @@ from pydantic import TypeAdapter, ValidationError
 from .ast_parser import FileState
 
 _FILES = TypeAdapter(list[FileState])
-_SCHEMA = 1
+_SCHEMA = 2
 
 
 class ModuleCache:

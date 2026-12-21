@@ -62,6 +62,12 @@ class Resolver:
         for name in self.bases:
             self._linearize(name)
 
+        # Infer each link using ordinary lookup only, independent of class order.
+        self.delegates: dict[str, str] = {}
+        self.delegates = {
+            name: target for name in self.bases if (target := self._delegate_type(name))
+        }
+
     def _linearize(self, name: str) -> tuple[str, ...] | None:
         """C3 merge. Unknown, cyclic and inconsistent orders stay unresolved."""
         if name in self.mro:
@@ -132,6 +138,45 @@ class Resolver:
             symbol = self.symbols[symbol.parent]
             if symbol.kind != "class":
                 yield symbol
+
+    def _shadows_builtin(self, scope: Symbol, name: str) -> bool:
+        return any(
+            name in local.bindings
+            or name in self.imports[local.name]
+            or f"{local.name}.{name}" in self.symbols
+            or any(p.name == name for p in local.parameters)
+            or any(item.member == "*" for item in local.imports)
+            for local in self._scopes(scope)
+        )
+
+    def _delegate_type(self, owner: str) -> str | None:
+        order = self.mro[owner]
+        if not order or not (hook := self.member(owner, "__getattr__")):
+            return None
+        method = self.symbols[hook]
+        spec = method.delegation
+        if not spec or self._shadows_builtin(method, "getattr"):
+            return None
+        if self.member(owner, "__getattribute__"):
+            return None
+
+        ref = self._attribute(_Ref(owner, instance=True), spec.attribute, frozenset())
+        if ref and spec.via_method:
+            factory = self.symbols[ref.name]
+            if factory.kind != "method" or set(factory.decorators) - {
+                "staticmethod",
+                "classmethod",
+            }:
+                return None
+            ref = self._returned(ref)
+        if (
+            ref
+            and ref.instance
+            and self.mro.get(ref.name)
+            and not self.member(ref.name, "__getattribute__")
+        ):
+            return ref.name
+        return None
 
     def _global(self, local: Symbol, name: str) -> str | None:
         item = self.imports[local.name].get(name)
@@ -214,18 +259,32 @@ class Resolver:
                 return None
         return None
 
+    def _attribute_order(self, ref: _Ref, attr: str) -> Iterator[tuple[str, bool]]:
+        """Exhaust each concrete C3 order before trying its instance fallback."""
+        owner = ref.name
+        seen = set()
+        while owner not in seen:
+            for cls in self.mro.get(owner) or (owner,):
+                yield cls, owner != ref.name
+            if not ref.instance or attr.startswith("__") or owner not in self.delegates:
+                return
+            seen.add(owner)
+            owner = self.delegates[owner]
+
     def _attribute(self, ref: _Ref, attr: str, trail: Trail) -> _Ref | None:
         if ref.name not in self.symbols:  # implicit namespace package
             return _Ref(f"{ref.name}.{attr}")
         owner = self.symbols[ref.name]
         if owner.kind not in {"class", "module"}:
             return None
-        for cls in self.mro.get(ref.name) or (ref.name,):
+        for cls, delegated in self._attribute_order(ref, attr):
             if ref.instance and (cls, attr) in self.mutable_fields:
                 return None
             scope = self.symbols[cls]
             init = self.symbols.get(f"{cls}.__init__") if ref.instance else None
             field = f"self.{attr}"
+            if delegated and (attr in scope.bindings or (init and field in init.bindings)):
+                return None
             if init and field in init.bindings:
                 declared = None
                 if attr in scope.bindings:
@@ -236,7 +295,11 @@ class Resolver:
             if attr in scope.bindings:
                 return self._binding(scope, attr, trail)
             if target := self._static(cls, attr):
+                if delegated and self.symbols[target].kind != "method":
+                    return None
                 return _Ref(target)
+            if attr in self.imports[cls]:
+                return None  # An unresolved binding still masks a delegated name.
         return None
 
     def _returned(self, ref: _Ref) -> _Ref | None:
@@ -261,13 +324,7 @@ class Resolver:
                 or scope.kind != "method"
                 or "staticmethod" in scope.decorators
                 or not scope.parameters
-                or any(
-                    "super" in local.bindings
-                    or "super" in self.imports[local.name]
-                    or f"{local.name}.super" in self.symbols
-                    or any(p.name == "super" for p in local.parameters)
-                    for local in self._scopes(scope)
-                )
+                or self._shadows_builtin(scope, "super")
             ):
                 return None
             parts.pop(0)

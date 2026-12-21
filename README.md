@@ -148,7 +148,7 @@ rechecks file hashes before reusing parsed modules.
 | Layer | Responsibility |
 | --- | --- |
 | [AST parser](src/analyzer/ast_parser.py) | Index modules, relative and absolute imports, inheritance, nested definitions, async functions, parameters and call sites with source positions. |
-| [Name resolver](src/analyzer/_resolver.py) | Resolve aliases, re-exports, typed receivers, factory results and inherited methods with C3 linearization. |
+| [Name resolver](src/analyzer/_resolver.py) | Resolve aliases, re-exports, typed receivers, factory results, inherited methods and typed `__getattr__` delegation. |
 | [Dependency graph](src/analyzer/dependency_graph.py) | Store typed edges in a NetworkX `MultiDiGraph` and run impact, cycle and test queries. |
 | [Retriever](src/retriever/context.py) | Rank source locations by distance. Prefer specific definitions over entire modules at equal distance. |
 | [Issue locator](src/retriever/issue_locator.py) | Rank entry points from a bug description and build a bounded slice of source code. |
@@ -181,6 +181,14 @@ and return values, including quoted names and import aliases. It can connect
 from a declaration or an assignment in `__init__`. For `self`, `cls` and
 zero-argument `super()`, C3 lookup starts from the class defining the method.
 Runtime subclass overrides can change that lookup.
+
+For a missing instance method, the resolver recognises a plain `__getattr__`
+that returns `getattr(self.backend, name)` or `getattr(self.factory(...), name)`.
+The field or factory must resolve to one repository class. Lookup checks the
+facade's C3 order first, then the delegate's. A match creates a normal `calls`
+edge from the caller to the implementation. Double-underscore names, dynamic
+registries and conditional forwarding are excluded. Cycles stop at the first
+repeated type.
 
 Unions, conflicting assignments, unknown factory results and incomplete or
 inconsistent base orders can leave calls unresolved. The analyser does not
@@ -310,7 +318,7 @@ per slice, using four characters per token.
 | 8000 | `graph_hybrid` | 100.0% | 100.0% | 100.0% | 66.7% | 1900.6 | 476 |
 
 Only complete test definitions in the slice are eligible. The graph method
-also requires a call path to a seed or a direct local helper. Adding helpers
+also requires a call path to a seed or a direct local helper. Typed delegation
 left all 45 synthetic results unchanged, including graph test recall of
 80%, 84% and 100%. This small synthetic run measures retrieval only.
 See [cases and scoring](benchmarks/README.md).
@@ -337,7 +345,7 @@ including headers and separators. The table shows mean reference-symbol recall a
 | 1000 | 0.0% | 33.3% | 33.3% |
 | 2000 | 0.0% | 44.4% | 33.3% |
 
-Graph Recall@5 was unchanged after adding direct callees. At 2000 tokens on
+Graph Recall@5 was unchanged after adding typed delegation. At 2000 tokens on
 `cgv-fields`, the fourth and fifth lexical matches still fit in the first five complete
 non-test definitions. The reference method `Resolver.resolve` ranked sixth in
 raw search. A direct caller took one slot in the graph slice and the budget
@@ -355,22 +363,25 @@ The [pinned manifest](benchmarks/external_corpus.json) covers two independent
 fixes in [TinyDB](https://github.com/msiemens/tinydb). All six existing
 regressions for document IDs and one new regression for regex flags failed
 on their respective parents and passed on the fixes. The table shows mean
-reference-symbol recall at five across the two tasks.
+reference-symbol recall at five across the two tasks. The baseline is
+`cc760d0`, before typed delegation.
 
 | Estimated token cap | `text_grep` | `lexical_only` | `graph_hybrid` before | `graph_hybrid` now |
 | ---: | ---: | ---: | ---: | ---: |
 | 500 | 0% | 50% | 50% | 50% |
 | 1000 | 0% | 50% | 50% | 50% |
-| 2000 | 0% | 50% | 50% | **100%** |
+| 2000 | 0% | 50% | 100% | **50%** |
 
-At 2000 tokens, following direct calls from `Table.insert_multiple` and
-`Table.remove` placed `Table._update_table` fifth. The graph found two
-passing tests through shared code. **Existing test recall stayed at 0/6**
-for every method. Dynamic forwarding via `TinyDB.__getattr__` leaves those
-six tests without resolved call paths to the helper. Both
-upstream implementation patches passed the original suites and regression
-checks with zero new failures. These were positive controls. No live model
-was available, so paired agent repair rates remain unmeasured.
+The graph now connects **5 of 6** failing document ID tests to
+`Table._update_table` through the facade. The sixth uses an untyped
+`with … as` binding. At 2000 tokens the graph selected **1/6 (16.7%)**,
+up from 0/6. At 500 and 1000 tokens it selected none. Both baselines
+selected none at any budget. The newly resolved callers consumed the space
+that previously held the helper, reducing mean graph Recall@5 at 2000 tokens.
+
+In an earlier positive control, both upstream patches passed the original
+suites and regression checks with zero new failures. Paired agent repair
+rates remain unmeasured.
 See [reproduction commands and results](benchmarks/README.md#tinydb-external-corpus).
 
 ## Paired agent evaluation
@@ -436,6 +447,7 @@ full suite. The [benchmark protocol](benchmarks/README.md) defines the compariso
 - [x] Benchmark historical retrieval under fixed budgets and verify supplied patches.
 - [x] Run paired patch generation and evaluation with offline and command adapters.
 - [x] Add incremental indexing and improve dispatch resolution.
+- [x] Trace calls through typed `__getattr__` delegation.
 - [x] Connect the paired runner to an OpenAI-compatible Chat Completions endpoint.
 - [-] Measure paired agent repair rates on an external historical bug corpus.
   TinyDB retrieval and patch replay are complete. Live generation is pending.
