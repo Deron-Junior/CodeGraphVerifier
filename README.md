@@ -96,10 +96,11 @@ assert len(result["code_slice"]) <= 4000
    to a method of the same class or a function defined in the same module.
    These helpers can reveal tests that reach shared code through a different
    public entry point. Test discovery follows call paths beyond the depth limit.
-4. **Read.** The slice starts with the seeds, their direct callers and up to
-   `top_k` additional related tests. It then alternates between local helpers,
-   the next `top_k` lexical matches and more distant expansion. Helpers with
-   one leading underscore come first within the helper list.
+4. **Read.** The slice starts with the seeds. Private local helpers called
+   directly by a seed come next. Their names start with a single underscore.
+   Direct callers and up to `top_k` additional related tests follow. The remaining
+   slots rotate between public local callees, the next `top_k` lexical matches
+   and more distant expansion.
    The character budget includes headers and separators. The final snippet
    may be cut short. Graph metadata, seed scores and test names are returned
    separately. Use `max_chars=0` for metadata alone.
@@ -318,7 +319,7 @@ per slice, using four characters per token.
 | 8000 | `graph_hybrid` | 100.0% | 100.0% | 100.0% | 66.7% | 1900.6 | 476 |
 
 Only complete test definitions in the slice are eligible. The graph method
-also requires a call path to a seed or a direct local helper. Typed delegation
+also requires a call path to a seed or a direct local helper. Prioritising private helpers
 left all 45 synthetic results unchanged, including graph test recall of
 80%, 84% and 100%. This small synthetic run measures retrieval only.
 See [cases and scoring](benchmarks/README.md).
@@ -345,11 +346,10 @@ including headers and separators. The table shows mean reference-symbol recall a
 | 1000 | 0.0% | 33.3% | 33.3% |
 | 2000 | 0.0% | 44.4% | 33.3% |
 
-Graph Recall@5 was unchanged after adding typed delegation. At 2000 tokens on
-`cgv-fields`, the fourth and fifth lexical matches still fit in the first five complete
-non-test definitions. The reference method `Resolver.resolve` ranked sixth in
-raw search. A direct caller took one slot in the graph slice and the budget
-cut off the method before its end.
+Graph Recall@5 stayed unchanged after moving private helpers ahead of callers.
+At 2000 tokens on `cgv-fields`, two private helpers and a direct caller now
+follow the two non-test seeds in the first five definitions. Only the start
+of the reference method `Resolver.resolve` fits in the graph slice.
 
 All three tests first appeared in the fix, so test selection recall was 0%
 for every method. A separate replay of the known analyzer patch passed the
@@ -364,20 +364,19 @@ fixes in [TinyDB](https://github.com/msiemens/tinydb). All six existing
 regressions for document IDs and one new regression for regex flags failed
 on their respective parents and passed on the fixes. The table shows mean
 reference-symbol recall at five across the two tasks. The baseline is
-`cc760d0`, before typed delegation.
+`62a3395`, which placed direct callers ahead of private helpers.
 
 | Estimated token cap | `text_grep` | `lexical_only` | `graph_hybrid` before | `graph_hybrid` now |
 | ---: | ---: | ---: | ---: | ---: |
 | 500 | 0% | 50% | 50% | 50% |
 | 1000 | 0% | 50% | 50% | 50% |
-| 2000 | 0% | 50% | 100% | **50%** |
+| 2000 | 0% | 50% | 50% | **100%** |
 
-The graph now connects **5 of 6** failing document ID tests to
-`Table._update_table` through the facade. The sixth uses an untyped
-`with … as` binding. At 2000 tokens the graph selected **1/6 (16.7%)**,
-up from 0/6. At 500 and 1000 tokens it selected none. Both baselines
-selected none at any budget. The newly resolved callers consumed the space
-that previously held the helper, reducing mean graph Recall@5 at 2000 tokens.
+At 2000 tokens, `Table._update_table` ranked fifth and the same failing
+document ID test still fit in the slice. **Existing test recall held at
+1/6 (16.7%)**. It was zero at 500 and 1000 tokens and for both lexical
+baselines at all budgets. The graph connects five of the six failures to
+the helper through the facade. The sixth uses an untyped `with … as` binding.
 
 In an earlier positive control, both upstream patches passed the original
 suites and regression checks with zero new failures. Paired agent repair

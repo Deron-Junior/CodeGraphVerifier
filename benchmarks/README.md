@@ -40,7 +40,7 @@ source budget and cannot earn credit on their own.
 | --- | --- | --- |
 | `text_grep` | Whole Python files by distinct matching query tokens, then total hits and module name. Matching uses the locator's identifier splitting and stop words. | All complete tests in the slice |
 | `lexical_only` | All positive BM25+ and TF-IDF symbol matches, in score order, without expansion | All complete tests in the slice |
-| `graph_hybrid` | Three seeds, direct callers, reserved tests, then local callees interleaved with lexical matches and graph expansion | Complete tests in the slice with a call path to a seed or a direct local callee |
+| `graph_hybrid` | Three seeds, private local callees, direct callers, reserved tests, then public local callees interleaved with lexical matches and graph expansion | Complete tests in the slice with a call path to a seed or a direct local callee |
 
 The graph method ranks once. Only the first three matches seed the depth-two
 reverse impact graph. The locator separately follows outgoing `calls` edges
@@ -48,13 +48,14 @@ one hop to methods of the same class and top-level functions of the same
 module. It skips double-underscore names, including implicit constructors.
 The impact graph retains its original reverse distances.
 
-Seeds and direct callers lead the slice. Up to three additional tests follow.
+Local callees with one leading underscore follow the seeds immediately.
+Direct callers come next, followed by up to three additional tests.
 Tests reaching a seed take precedence over those reaching only a helper.
 Within each group, tests sort by impact distance and name, with tests beyond
-the depth limit last. The next slots rotate between local callees, the next
+the depth limit last. The next slots rotate between public local callees, the next
 three lexical matches and remaining tests or more distant dependants.
-Single-underscore helpers come first, with ties broken by lexical rank and
-qualified name. Each symbol gets one slot. Functions that only import or
+Within each callee group, lexical rank breaks ties before qualified name.
+Each symbol gets one slot. Functions that only import or
 enclose a seed come last unless independently ranked.
 
 The JSON contains one row per case, budget and method in `results`. Inspect
@@ -72,7 +73,7 @@ cases and reports `ceil(avg_chars / 4)` as an approximate token count.
 The [published run](../README.md#fixed-budget-benchmark) used Python 3.12.16,
 NetworkX 3.7, rank-bm25 0.2.2, scikit-learn 1.10.0 and NumPy 2.5.5.
 
-Compared with `cc760d0`, typed delegation left the synthetic JSON
+Compared with `62a3395`, prioritising private helpers left the synthetic JSON
 unchanged across all five projects, three budgets and three strategies.
 
 | Character cap | Test recall before | Test recall after | Mean chars before | Mean chars after |
@@ -141,23 +142,23 @@ The local Python 3.12.16 run used three reconstructed reports from one
 CodeGraphVerifier commit pair, `8200dab` to `0080a5f`. All three tests failed
 on the parent and passed on the fix. No LLM ran. Since there was one repository,
 its means equal the aggregate over all 27 slices. Mean cold time to construct
-the shared graph and lexical index was **113.5 ms** per task, excluding Git
+the shared graph and lexical index was **108.4 ms** per task, excluding Git
 export. Warm times cover ranking and rendering on that index, excluding scoring
 and test execution. Timings vary with hardware and load.
 
 | Token cap | Method | Recall@5 | Test recall | Mean warm query | Mean estimated tokens |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 500 | `text_grep` | 0.0% | 0.0% | 11.77 ms | 500.0 |
-| 500 | `lexical_only` | 22.2% | 0.0% | 1.44 ms | 500.0 |
-| 500 | `graph_hybrid` | 22.2% | 0.0% | 4.66 ms | 500.0 |
-| 1000 | `text_grep` | 0.0% | 0.0% | 10.43 ms | 1000.0 |
-| 1000 | `lexical_only` | 33.3% | 0.0% | 1.47 ms | 1000.0 |
-| 1000 | `graph_hybrid` | 33.3% | 0.0% | 4.20 ms | 1000.0 |
-| 2000 | `text_grep` | 0.0% | 0.0% | 10.38 ms | 2000.0 |
-| 2000 | `lexical_only` | 44.4% | 0.0% | 1.55 ms | 1769.7 |
-| 2000 | `graph_hybrid` | 33.3% | 0.0% | 4.34 ms | 1999.7 |
+| 500 | `text_grep` | 0.0% | 0.0% | 10.45 ms | 500.0 |
+| 500 | `lexical_only` | 22.2% | 0.0% | 1.32 ms | 500.0 |
+| 500 | `graph_hybrid` | 22.2% | 0.0% | 4.51 ms | 500.0 |
+| 1000 | `text_grep` | 0.0% | 0.0% | 10.41 ms | 1000.0 |
+| 1000 | `lexical_only` | 33.3% | 0.0% | 1.45 ms | 1000.0 |
+| 1000 | `graph_hybrid` | 33.3% | 0.0% | 4.10 ms | 1000.0 |
+| 2000 | `text_grep` | 0.0% | 0.0% | 10.61 ms | 2000.0 |
+| 2000 | `lexical_only` | 44.4% | 0.0% | 1.56 ms | 1769.7 |
+| 2000 | `graph_hybrid` | 33.3% | 0.0% | 4.48 ms | 1999.7 |
 
-Graph Recall@5 stayed at 22.2%, 33.3% and 33.3% after adding typed delegation.
+Graph Recall@5 stayed at 22.2%, 33.3% and 33.3% after prioritising private helpers.
 All three tests were introduced in the fix, so this sample cannot distinguish
 test selectors. The fixture in pytest also includes a searchable failing test.
 Manual review of the historical misses found three patterns.
@@ -166,13 +167,12 @@ Manual review of the historical misses found three patterns.
   `Resolver.resolve` at 500 tokens and found all three labels at 1000.
 - `cgv-parameters` missed both labels throughout. At 2000 tokens the two
   symbol rankers returned parameter extraction helpers ahead of name resolution.
-- On `cgv-fields` at 2000 tokens, `_Visitor._definition` and `_node_ids`
-  replaced two distant dependants in the graph's first five results. These
-  methods rank fourth and fifth in raw search. `Resolver.resolve` ranks sixth.
-  The first seed is a test, so lexical scoring skips it and credits
-  `Resolver.resolve` in fifth place. The graph slice also includes the direct
-  caller `HybridIssueLocator.slice_sources`. It fills one of the five slots,
-  and only a prefix of `Resolver.resolve` fits. Neither strategy retrieved
+- On `cgv-fields` at 2000 tokens, the graph's first five results include
+  two non-test seeds, `_Visitor._definition`, `_Visitor._body` and the caller
+  `HybridIssueLocator.slice_sources`. The lexical match `_node_ids` now falls
+  outside the first five. Only a prefix of `Resolver.resolve` fits. In raw
+  lexical search it ranks sixth, but the first match is a test, so
+  `lexical_only` gets credit for it in fifth place. Neither strategy retrieved
   the two assignment helpers in its first five results.
 
 ### Evaluating supplied patches
@@ -268,20 +268,20 @@ python -m benchmarks.historical --manifest $manifest --token-budgets 2000 --k 5 
 
 One repository contributed two equally weighted tasks. The repository and
 aggregate means therefore coincide. The existing-test column covers only
-the document ID task. Cold indexing averaged 148.6 ms per task. The source
+the document ID task. Cold indexing averaged 153.5 ms per task. The source
 cap includes headers and separators at four characters per estimated token.
 
 | Budget | Method | Recall@5 | Existing test recall | Warm query | Mean estimated tokens |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 500 | `text_grep` | 0% | 0% | 16.70 ms | 500 |
-| 500 | `lexical_only` | 50% | 0% | 2.64 ms | 500 |
-| 500 | `graph_hybrid` | 50% | 0% | 5.90 ms | 500 |
-| 1000 | `text_grep` | 0% | 0% | 15.32 ms | 1000 |
-| 1000 | `lexical_only` | 50% | 0% | 3.03 ms | 1000 |
-| 1000 | `graph_hybrid` | 50% | 0% | 7.01 ms | 1000 |
-| 2000 | `text_grep` | 0% | 0% | 14.02 ms | 2000 |
-| 2000 | `lexical_only` | 50% | 0% | 2.60 ms | 2000 |
-| 2000 | `graph_hybrid` | 50% | **16.7%** | 5.43 ms | 1892.0 |
+| 500 | `text_grep` | 0% | 0% | 16.50 ms | 500 |
+| 500 | `lexical_only` | 50% | 0% | 2.94 ms | 500 |
+| 500 | `graph_hybrid` | 50% | 0% | 6.76 ms | 500 |
+| 1000 | `text_grep` | 0% | 0% | 14.23 ms | 1000 |
+| 1000 | `lexical_only` | 50% | 0% | 2.48 ms | 1000 |
+| 1000 | `graph_hybrid` | 50% | 0% | 4.98 ms | 1000 |
+| 2000 | `text_grep` | 0% | 0% | 13.75 ms | 2000 |
+| 2000 | `lexical_only` | 50% | 0% | 2.80 ms | 2000 |
+| 2000 | `graph_hybrid` | **100%** | **16.7%** | 5.51 ms | 1892.0 |
 
 Both symbol rankers found `Query.matches` and `Query.search` at every budget.
 On the document ID parent, `TinyDB.__getattr__` forwards names to a method
@@ -292,17 +292,19 @@ and one constructs the database directly. In `test_doc_ids_json` the resolver
 cannot infer the type bound by `with TinyDB(path) as _db`.
 
 Only complete test definitions in the slice count. The three seeds alone
-cost 4037 characters. At 2000 estimated tokens the graph selected six tests,
-including one failure, `test_cutom_mapping_type_with_json` (upstream spelling).
-Existing test recall rose from 0/6 at `cc760d0` to **1/6**. The CLI reports
+cost 4037 characters. At 2000 estimated tokens the graph selected three tests,
+down from six at `62a3395`. Both runs selected the same failing test,
+`test_cutom_mapping_type_with_json` (upstream spelling), keeping existing
+test recall at **1/6**. The CLI reports
 **8.3%** mean test recall across both tasks because the regex test first
 appeared in the fix. All other method and budget combinations scored zero.
 
-At `cc760d0`, `Table._update_table` ranked fifth at 2000 tokens. It remains a
-direct callee of `Table.insert_multiple` and `Table.remove`. Newly resolved
-callers now fill the slice before the helper, with `tests.conftest.db` in
-fifth place. Mean graph Recall@5 fell from **100% to 50%** at this budget
-and stayed at 50% at both smaller budgets. Timings are single local measurements.
+At 2000 tokens, the graph now places `Table._update_table` immediately after
+the seeds. Both `Table.insert_multiple` and `Table.remove` call it directly.
+Each contains a nested function, so the helper ranks fifth among complete
+non-test definitions, replacing `tests.conftest.db` at `62a3395`. Mean graph
+Recall@5 rose from **50% to 100%** at this budget and stayed at 50% at both
+smaller budgets. Timings are single local measurements.
 
 The [control exporter](tinydb_controls.py) takes only the upstream diff under
 `tinydb/`. It uses one unpaired `graph_hybrid` slot per task at 2000 tokens

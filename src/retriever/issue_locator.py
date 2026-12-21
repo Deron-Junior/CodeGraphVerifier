@@ -196,11 +196,22 @@ class HybridIssueLocator:
         callers = {
             source for source, _, kind in graph.in_edges(names, keys=True) if kind == "calls"
         }
+        # _local_callees already excludes double-underscore names.
+        private = {n for n in helpers if n.rsplit(".", 1)[-1].startswith("_")}
+        public = helpers - private
+        ranks = {s["name"]: i for i, s in enumerate(matches[top_k:])}
+
+        def callee_rank(name: str) -> tuple[int, str]:
+            return ranks.get(name, top_k), name
+
+        names.extend(sorted(private, key=callee_rank))
         distant, references = [], []
         for node in impact["nodes"]:
             name = node["name"]
             if not node["distance"] or node["kind"] not in {"function", "method"}:
                 continue
+            if name in private:
+                continue  # A recursive helper can also be a caller.
             if name in callers:
                 names.append(name)
             elif name in all_tests:
@@ -218,12 +229,7 @@ class HybridIssueLocator:
         )
         names.extend(related[:top_k])
         reserved = set(names)
-        # Preserve lexical rank among equally private callees before breaking ties by name.
-        ranks = {s["name"]: i for i, s in enumerate(matches[top_k:])}
-        callees = sorted(
-            helpers - reserved,
-            key=lambda n: (not n.rsplit(".", 1)[-1].startswith("_"), ranks.get(n, top_k), n),
-        )
+        callees = sorted(public - reserved, key=callee_rank)
         lexical = [n for n in ranks if n not in reserved and n not in helpers]
         # Each symbol gets only its highest-priority slot across the three queues.
         promoted = helpers.union(ranks)

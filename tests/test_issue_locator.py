@@ -225,9 +225,9 @@ def test_private_callee_and_sibling_test_survive_a_small_budget(tmp_path: Path):
     assert [s["name"] for s in plan.seeds] == ["queueing.Queue.update"]
     assert plan.names[:4] == [
         "queueing.Queue.update",
+        "queueing.Queue._apply_batch",
         "queueing.submit",
         "test_api.test_submit",
-        "queueing.Queue._apply_batch",
     ]
     assert plan.related_tests == ["test_api.test_empty", "test_api.test_submit"]
     result = locator.locate(issue, max_chars=440, top_k=1)
@@ -237,6 +237,89 @@ def test_private_callee_and_sibling_test_survive_a_small_budget(tmp_path: Path):
     assert "_unused" not in result["code_slice"]
     assert "queueing.Queue._unused" not in plan.names
     assert "queueing.Queue._apply_batch" not in {n["name"] for n in result["impact"]["nodes"]}
+
+
+def test_shared_private_helper_precedes_callers_and_facade_tests(tmp_path: Path):
+    (tmp_path / "engine.py").write_text(
+        dedent('''
+            class Engine:
+                def publish(self):
+                    """Reconcile shipments."""
+                    return self._helper(self.prepare())
+
+                def retry(self):
+                    """Reconcile shipments."""
+                    return self._helper(1)
+
+                def _helper(self, n):
+                    return n + 1
+
+                def prepare(self):
+                    return 1
+
+            class Facade:
+                def __init__(self):
+                    self._engine = Engine()
+
+                def __getattr__(self, name):
+                    return getattr(self._engine, name)
+        ''').lstrip(),
+        encoding="utf-8",
+    )
+    (tmp_path / "jobs.py").write_text(
+        "from engine import Engine, Facade\n\n"
+        "def batch():\n    return Engine().publish()\n\n"
+        "def scheduled():\n    return Facade().retry()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_jobs.py").write_text(
+        "from engine import Facade\nfrom jobs import batch\n\n"
+        "def test_batch():\n    assert batch() == 2\n\n"
+        "def test_facade():\n    assert Facade().retry() == 2\n",
+        encoding="utf-8",
+    )
+    locator = HybridIssueLocator(tmp_path)
+    issue = "Reconcile shipments"
+    plan = locator.plan(issue, top_k=2)
+    seeds = [s["name"] for s in plan.seeds]
+    assert set(seeds) == {"engine.Engine.publish", "engine.Engine.retry"}
+    assert plan.names == [
+        *seeds,
+        "engine.Engine._helper",
+        "jobs.batch",
+        "jobs.scheduled",
+        "test_jobs.test_facade",
+        "test_jobs.test_batch",
+        "engine.Engine.prepare",
+        "engine.Facade.__init__",
+    ]
+    distances = {n["name"]: n["distance"] for n in plan.impact["nodes"]}
+    assert "engine.Engine._helper" not in distances
+    assert distances["jobs.scheduled"] == distances["test_jobs.test_facade"] == 1
+    assert distances["test_jobs.test_batch"] == 2
+
+    tight = locator.locate(issue, max_chars=360, top_k=2)["code_slice"]
+    assert len(tight) <= 360
+    assert "return n + 1" in tight and "def batch" not in tight
+    result = locator.locate(issue, max_chars=700, top_k=2)
+    assert result["related_tests"] == ["test_jobs.test_batch", "test_jobs.test_facade"]
+    code = result["code_slice"]
+    assert len(code) <= 700
+    assert code.index("def _helper") < code.index("def batch") < code.index("def scheduled")
+    assert "assert Facade().retry() == 2" in code and "assert batch() == 2" in code
+
+
+def test_recursive_helper_keeps_one_slot_and_its_reverse_distance(tmp_path: Path):
+    (tmp_path / "walk.py").write_text(
+        "def traverse(n):\n    return _step(n) if n else 0\n\n"
+        "def _step(n):\n    return traverse(n - 1)\n\n"
+        "def start():\n    return traverse(3)\n",
+        encoding="utf-8",
+    )
+    plan = HybridIssueLocator(tmp_path).plan("traverse", top_k=1)
+    assert plan.names == ["walk.traverse", "walk._step", "walk.start"]
+    distances = {n["name"]: n["distance"] for n in plan.impact["nodes"]}
+    assert distances["walk._step"] == distances["walk.start"] == 1
 
 
 def test_forward_expansion_stays_local_and_one_hop(tmp_path: Path):
