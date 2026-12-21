@@ -215,11 +215,16 @@ class HybridIssueLocator:
         names.extend(sorted(private, key=callee_rank))
         ranked_tests = sorted(
             all_tests.difference(names),
-            key=lambda n: (n not in tests, distances.get(n, depth + 1), -scores.get(n, 0.0), n),
+            key=lambda n: (
+                n not in tests,
+                not (scores.get(n, 0.0) > 0),
+                -scores.get(n, 0.0),
+                distances.get(n, depth + 1),
+                n,
+            ),
         )
-        # Reorder only test slots among direct callers. Other callers keep their positions.
-        direct_tests = (n for n in ranked_tests if n in callers)
-        related = [n for n in ranked_tests if n not in callers]
+        # Keep caller positions, but fill test slots from the same queue at every depth.
+        pending_tests = iter(ranked_tests)
         distant, references = [], []
         for node in impact["nodes"]:
             name = node["name"]
@@ -228,7 +233,7 @@ class HybridIssueLocator:
             if name in private:
                 continue  # A recursive helper can also be a caller.
             if name in callers:
-                names.append(next(direct_tests) if name in all_tests else name)
+                names.append(next(pending_tests) if name in all_tests else name)
             elif name in all_tests:
                 continue  # Ordered separately, including tests beyond the impact depth.
             elif node["distance"] == 1:
@@ -238,6 +243,7 @@ class HybridIssueLocator:
                 distant.append(name)
 
         # Bound the test prefix so a large suite cannot crowd out lexical matches.
+        related = list(pending_tests)
         names.extend(related[:top_k])
         reserved = set(names)
         callees = sorted(public - reserved, key=callee_rank)

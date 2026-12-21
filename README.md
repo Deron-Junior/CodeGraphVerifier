@@ -101,10 +101,11 @@ assert len(result["code_slice"]) <= 4000
    public entry point. Test discovery follows call paths beyond the depth limit.
 4. **Read.** The slice starts with the seeds. Private local helpers called
    directly by a seed come next. Their names start with a single underscore.
-   Direct callers and up to `top_k` additional related tests follow. Within
-   each priority group and distance, tests with higher issue scores come
-   first. Qualified names break ties. Tests that call a seed directly compete
-   only for existing test slots among the callers. The remaining slots rotate
+   Direct callers and up to `top_k` additional related tests follow. Tests
+   reaching a seed take precedence over those reaching only a helper. Within
+   each group, higher issue scores win even beyond the impact depth. Distance
+   and qualified name break ties. This ranking fills every test slot, including
+   those among direct callers. The remaining slots rotate
    between public local callees, the next `top_k` lexical matches and more
    distant expansion.
    The character budget includes headers and separators. The final snippet
@@ -333,8 +334,8 @@ per slice, using four characters per token.
 | 8000 | `graph_hybrid` | 100.0% | 100.0% | 100.0% | 66.7% | 1900.6 | 476 |
 
 Only complete test definitions in the slice are eligible. The graph method
-also requires a call path to a seed or a direct local helper. The tokenizer
-change left all 45 synthetic results unchanged, including graph test recall of
+also requires a call path to a seed or a direct local helper. Ranking tests
+across depths left all 45 synthetic results unchanged, including graph test recall of
 80%, 84% and 100%. This small synthetic run measures retrieval only.
 See [cases and scoring](benchmarks/README.md).
 
@@ -360,7 +361,7 @@ including headers and separators. The table shows mean reference-symbol recall a
 | 1000 | 0.0% | 33.3% | 33.3% |
 | 2000 | 0.0% | 44.4% | 33.3% |
 
-Graph Recall@5 stayed unchanged after the tokenizer update.
+Graph Recall@5 stayed unchanged after ranking tests across call depths.
 At 2000 tokens on `cgv-fields`, two private helpers and a direct caller
 follow the two non-test seeds in the first five definitions. Only the start
 of the reference method `Resolver.resolve` fits in the graph slice.
@@ -378,7 +379,7 @@ fixes in [TinyDB](https://github.com/msiemens/tinydb). All six existing
 regressions for document IDs and one new regression for regex flags failed
 on their respective parents and passed on the fixes. The table shows mean
 reference-symbol recall at five across the two tasks. The previous run at
-`bfd59b0` used the same budgets and issue descriptions.
+`71aa8f1` used the same budgets and issue descriptions.
 
 | Estimated token cap | `text_grep` | `lexical_only` | `graph_hybrid` |
 | ---: | ---: | ---: | ---: |
@@ -386,12 +387,12 @@ reference-symbol recall at five across the two tasks. The previous run at
 | 1000 | 0% | 50% | **100%** |
 | 2000 | 0% | 50% | **100%** |
 
-At 1000 tokens, graph Recall@5 rose from 50% to **100%**. It stayed at
-100% at 2000 tokens. The graph still connects all six failing document ID
-tests to `Table._update_table`. Five now match the token `ids`. At both
-budgets, `test_doc_ids_json` fit in the graph slice, raising **existing test
-recall from 0/6 to 1/6 (16.7%)**. At 2000 tokens `lexical_only` also selected
-one failure, `test_update_ids`. No method selected a failure at 500 tokens.
+At both 1000 and 2000 tokens, graph Recall@5 stayed at **100%** and
+**existing test recall rose from 1/6 (16.7%) to 2/6 (33.3%)**. All six
+failing document ID tests still reach `Table._update_table`. The two
+complete failures in each slice were `test_update_ids` and `test_remove_ids`,
+both outside the depth-two impact graph. At 2000 tokens `lexical_only`
+selected only `test_update_ids`. No method selected a failure at 500 tokens.
 
 In an earlier positive control, both upstream patches passed the original
 suites and regression checks with zero new failures. Paired agent repair
@@ -463,7 +464,7 @@ full suite. The [benchmark protocol](benchmarks/README.md) defines the compariso
 - [x] Add incremental indexing and improve dispatch resolution.
 - [x] Trace calls through typed `__getattr__` delegation.
 - [x] Infer simple `with` and `async with` targets from context manager entry methods.
-- [x] Rank reachable tests by issue relevance within each priority and distance group.
+- [x] Rank reachable tests by issue relevance across call depths.
 - [x] Connect the paired runner to an OpenAI-compatible Chat Completions endpoint.
 - [-] Measure paired agent repair rates on an external historical bug corpus.
   TinyDB retrieval and patch replay are complete. Live generation is pending.

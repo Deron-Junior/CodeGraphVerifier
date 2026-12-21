@@ -300,7 +300,54 @@ def test_reachable_tests_use_full_issue_scores_within_a_distance(tmp_path: Path,
     assert "def test_credential" not in code
 
 
-def test_relevance_cannot_override_distance_or_helper_priority(tmp_path: Path):
+@pytest.mark.parametrize("near_name", ["test_basic", "test_token"])
+def test_reachable_match_beyond_depth_wins_a_bounded_test_slot(tmp_path: Path, near_name: str):
+    (tmp_path / "auth.py").write_text(
+        dedent('''
+            def validate_credential_token_expiry():
+                """Validate credential token expiry."""
+                return True
+
+            def check(): return validate_credential_token_expiry()
+            def submit(): return check()
+        ''').lstrip(),
+        encoding="utf-8",
+    )
+    (tmp_path / "test_api.py").write_text(
+        "from auth import submit, validate_credential_token_expiry\n\n"
+        f"def {near_name}(): assert validate_credential_token_expiry()\n"
+        "def test_token_expiry(): assert submit()\n"
+        "def test_validate_credential_token_expiry(): assert True\n",
+        encoding="utf-8",
+    )
+    locator = HybridIssueLocator(tmp_path)
+    issue = "Validate credential token expiry"
+    seed = "auth.validate_credential_token_expiry"
+    near = f"test_api.{near_name}"
+    far = "test_api.test_token_expiry"
+    decoy = "test_api.test_validate_credential_token_expiry"
+    matches = [s["name"] for s in locator.search(issue)]
+    assert matches[:3] == [seed, decoy, far]
+    assert (near in matches) == (near_name == "test_token")
+    impact = locator.index.get_impact_subgraph(seed, depth=3)
+    assert impact.nodes[near]["distance"] == 1
+    assert impact.nodes[far]["distance"] == 3
+
+    plan = locator.plan(issue, top_k=1, depth=2)
+    assert plan.related_tests == [near, far]
+    assert far not in {n["name"] for n in plan.impact["nodes"]}
+    assert plan.names[:4] == [seed, "auth.check", far, near]
+    assert len(set(plan.names)) == len(plan.names)
+    result = locator.locate(issue, max_chars=330, top_k=1, depth=2)
+    assert result["related_tests"] == [near, far]
+    code = result["code_slice"]
+    assert len(code) <= 330
+    assert "def test_token_expiry(): assert submit()" in code
+    assert f"def {near_name}(" not in code
+    assert decoy not in code
+
+
+def test_relevance_overrides_distance_within_seed_and_helper_groups(tmp_path: Path):
     (tmp_path / "checkout.py").write_text(
         dedent('''
             def validate_credential():
@@ -311,6 +358,7 @@ def test_relevance_cannot_override_distance_or_helper_priority(tmp_path: Path):
             def submit(): return validate_credential()
             def batch(): return submit()
             def test_plain(): assert submit()
+            def test_empty(): assert batch()
             def test_token(): assert batch()
             def test_token_expiry(): assert _verify()
         ''').lstrip(),
@@ -326,8 +374,9 @@ def test_relevance_cannot_override_distance_or_helper_priority(tmp_path: Path):
         "checkout.submit",
     ]
     assert [n for n in plan.names if n in plan.related_tests] == [
-        "checkout.test_plain",
         "checkout.test_token",
+        "checkout.test_plain",
+        "checkout.test_empty",
         "checkout.test_token_expiry",
     ]
 
