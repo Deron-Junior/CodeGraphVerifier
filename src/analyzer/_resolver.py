@@ -10,6 +10,12 @@ from .ast_parser import Import, Project, Symbol
 type Trail = frozenset[tuple[str, str]]
 
 
+def _unquote(annotation: str) -> str:
+    if annotation[:1] in ("'", '"') and annotation[-1:] == annotation[:1]:
+        return annotation[1:-1]
+    return annotation
+
+
 @dataclass(frozen=True)
 class _Ref:
     name: str
@@ -186,9 +192,7 @@ class Resolver:
 
     def _type(self, scope: Symbol, annotation: str) -> str | None:
         """Only simple, optionally quoted, class paths in the declaration's scope."""
-        if annotation[:1] in ("'", '"') and annotation[-1:] == annotation[:1]:
-            annotation = annotation[1:-1]
-        parts = annotation.split(".")
+        parts = _unquote(annotation).split(".")
         if not all(part.isidentifier() for part in parts):
             return None
         for local in self._scopes(scope):
@@ -208,6 +212,63 @@ class Resolver:
             return None
         return None
 
+    def _is_self_type(self, scope: Symbol, annotation: str) -> bool:
+        """Recognize Self and typing aliases without treating a local namesake as Self."""
+        name, dot, rest = _unquote(annotation).partition(".")
+        for local in self._scopes(scope):
+            if name in local.bindings or f"{local.name}.{name}" in self.symbols:
+                return False
+            if name in self.imports[local.name]:
+                item = self.imports[local.name][name]
+                return item is not None and item.target + dot + rest in {
+                    "typing.Self",
+                    "typing_extensions.Self",
+                }
+        return name == "Self" and not dot
+
+    def _context_target(
+        self, scope: Symbol, expression: str, enter: str, trail: Trail
+    ) -> _Ref | None:
+        """Resolve the protocol on the concrete class, never through instance delegation."""
+        constructor = False
+        if expression.endswith("()"):
+            callee = self._reference(scope, expression[:-2], trail)
+            if not callee:
+                return None
+            constructor = callee.name in self.mro
+            context = self._returned(callee)
+        else:
+            context = self._reference(scope, expression, trail)
+        if not context or not context.instance or not (order := self.mro.get(context.name)):
+            return None
+
+        for cls in order:
+            if enter in self.symbols[cls].bindings or enter in self.imports[cls]:
+                return None
+            method = self.symbols.get(f"{cls}.{enter}")
+            if not method:
+                continue
+            if (
+                method.kind != "method"
+                or method.decorators
+                or method.is_async != (enter == "__aenter__")
+            ):
+                return None
+            if not method.returns:
+                return context if method.returns_self else None
+            owner = self.symbols[cls]
+            if self._is_self_type(owner, method.returns):
+                return context
+            result = self._type(owner, method.returns)
+            if not result or (method.returns_self and result not in order):
+                return None
+            return context if method.returns_self else _Ref(result, instance=True)
+
+        # A factory's return annotation alone says nothing about the entered value.
+        if constructor and enter == "__enter__" and not self.member(context.name, "__aenter__"):
+            return context
+        return None
+
     def _binding(
         self, scope: Symbol, name: str, trail: Trail, declared: _Ref | None = None
     ) -> _Ref | None:
@@ -217,6 +278,14 @@ class Resolver:
             return None
         types = {declared.name} if declared else set()
         for binding in scope.bindings[name]:
+            if binding.enter:
+                target = self._context_target(
+                    scope, binding.value or "", binding.enter, trail | {key}
+                )
+                if not target:
+                    return None
+                types.add(target.name)
+                continue
             if binding.annotation:
                 types.add(self._type(scope, binding.annotation))
             if binding.value is not None:

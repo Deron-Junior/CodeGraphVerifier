@@ -63,6 +63,7 @@ class Call:
 class Binding:
     annotation: str | None
     value: str | None
+    enter: Literal["__enter__", "__aenter__"] | None = None
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,7 @@ class Symbol:
     bindings: dict[str, list[Binding]] = field(default_factory=dict)
     docstring: str = ""
     delegation: Delegation | None = None
+    returns_self: bool = False
 
 
 @dataclass(frozen=True)
@@ -146,6 +148,27 @@ def _chain(node: ast.expr) -> str | None:
 
 def _source(node: ast.AST | None) -> str | None:
     return ast.unparse(node) if node is not None else None
+
+
+def _returns_self(node: Function) -> bool:
+    """Require a final receiver return without competing exits or rebinding."""
+    positional = node.args.posonlyargs + node.args.args
+    last = node.body[-1]
+    if not positional or not isinstance(last, ast.Return):
+        return False
+    receiver = positional[0].arg
+    if not isinstance(last.value, ast.Name) or last.value.id != receiver:
+        return False
+    return not any(
+        (isinstance(part, ast.Return) and part is not last)
+        or isinstance(part, (ast.Yield, ast.YieldFrom))
+        or (
+            isinstance(part, ast.Name)
+            and part.id == receiver
+            and not isinstance(part.ctx, ast.Load)
+        )
+        for part in ast.walk(node)
+    )
 
 
 def _delegation(node: Function) -> Delegation | None:
@@ -238,6 +261,8 @@ class _Visitor(ast.NodeVisitor):
         symbol.is_async = isinstance(node, ast.AsyncFunctionDef)
         if kind == "method" and node.name == "__getattr__" and symbol.name not in self.symbols:
             symbol.delegation = _delegation(node)
+        if kind == "method" and node.name in {"__enter__", "__aenter__"}:
+            symbol.returns_self = _returns_self(node)
         # Defaults are evaluated where the function is defined.
         for default in [*node.args.defaults, *node.args.kw_defaults]:
             if default is not None:
@@ -277,6 +302,17 @@ class _Visitor(ast.NodeVisitor):
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         self._bind(node.target, node.value, _source(node.annotation))
         self.generic_visit(node)
+
+    def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
+        enter = "__aenter__" if isinstance(node, ast.AsyncWith) else "__enter__"
+        for item in node.items:
+            if isinstance(item.optional_vars, ast.Name):
+                # Keep even an unknown expression, so it invalidates a prior binding.
+                binding = Binding(None, _chain(item.context_expr) or "", enter)
+                self.scope.bindings.setdefault(item.optional_vars.id, []).append(binding)
+        self.generic_visit(node)
+
+    visit_AsyncWith = visit_With
 
     def _bind(
         self, target: ast.expr, value: ast.expr | None, annotation: str | None = None

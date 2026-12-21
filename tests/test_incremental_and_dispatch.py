@@ -583,3 +583,198 @@ def test_delegation_cycles_terminate_at_a_real_method_or_a_miss(tmp_path):
     index = DependencyGraph.from_directory(tmp_path)
     assert calls(index, "proxy.test_cycle") == {"proxy.B.save"}
     assert not index.find_related_tests("proxy.Unrelated.missing")
+
+
+def test_with_targets_follow_entry_results_and_refresh(tmp_path, parsed):
+    root, cache = tmp_path / "repo", tmp_path / "cache"
+    api = write(
+        root,
+        "api.py",
+        '''
+        class Session:
+            def __enter__(self):
+                """Start a transaction."""
+                self.ready = True
+                return self
+            def __exit__(self, *args): pass
+            def commit(self): pass
+
+        class Client:
+            def send(self): pass
+
+        class Manager:
+            def __enter__(self) -> "Client": return Client()
+            def __exit__(self, *args): pass
+            def send(self): pass
+
+        def open_client() -> Manager: return Manager()
+        ''',
+    )
+    write(
+        root,
+        "test_api.py",
+        """
+        from api import Session, open_client
+        def test_delivery():
+            with Session() as s, open_client() as client:
+                s.commit()
+                client.send()
+        """,
+    )
+    index = DependencyGraph.from_directory(root, cache_dir=cache)
+    test = "test_api.test_delivery"
+    assert calls(index, test) == {
+        "api.Session",
+        "api.open_client",
+        "api.Session.commit",
+        "api.Client.send",
+    }
+    assert index.find_related_tests("Session.commit") == [test]
+    assert index.find_related_tests("Client.send") == [test]
+    assert not index.find_related_tests("Manager.send")
+    parsed.clear()
+    warm = DependencyGraph.from_directory(root, cache_dir=cache)
+    assert not parsed
+    assert nx.utils.graphs_equal(index.graph, warm.graph)
+    api.write_bytes(api.read_bytes().replace(b"return self", b"return dynamic()"))
+    assert warm.refresh()
+    assert parsed == ["api.py"]
+    assert not warm.find_related_tests("Session.commit")
+    assert warm.find_related_tests("Client.send") == [test]
+    assert_cold(warm)
+
+
+def test_with_inherited_self_and_explicit_entry_annotations(tmp_path):
+    write(
+        tmp_path,
+        "store.py",
+        """
+        from typing import Self
+        class Base:
+            def __enter__(self) -> Self: ...
+            def commit(self): pass
+        class Session(Base):
+            def commit(self): pass
+        class Proxy(Base):
+            def __enter__(self) -> "Session": return Session()
+            def commit(self): pass
+        class Unknown(Base):
+            def __enter__(self): return lookup()
+        def test_inherited(ctx: Session):
+            with ctx as s: s.commit()
+        def test_override():
+            with Proxy() as s: s.commit()
+        def test_unknown():
+            with Unknown() as s: s.commit()
+        """,
+    )
+    index = DependencyGraph.from_directory(tmp_path)
+    assert index.find_related_tests("Session.commit") == [
+        "store.test_inherited",
+        "store.test_override",
+    ]
+    assert not index.find_related_tests("Base.commit")
+    assert not index.find_related_tests("Proxy.commit")
+
+
+def test_with_self_alias_preserves_facade_dispatch_and_respects_shadowing(services):
+    write(
+        services,
+        "handles.py",
+        """
+        from typing import Self as Current
+        from services import Reader, Shadow
+        class Facade:
+            backend: Reader
+            def __enter__(self) -> "Current": ...
+            def __getattr__(self, name): return getattr(self.backend, name)
+        class Self(Shadow): pass
+        class Wrapper(Facade):
+            def __enter__(self) -> Self: return Self()
+        def test_forward():
+            with Facade() as handle: handle.fetch()
+        def test_redirect():
+            with Wrapper() as handle: handle.fetch()
+        """,
+    )
+    index = DependencyGraph.from_directory(services)
+    assert index.find_related_tests("Reader.fetch") == ["handles.test_forward"]
+    assert index.find_related_tests("Shadow.fetch") == ["handles.test_redirect"]
+
+
+def test_with_rejects_unknown_entries_and_conflicting_assignments(tmp_path):
+    write(
+        tmp_path,
+        "db.py",
+        """
+        class Session:
+            def __enter__(self) -> "Session": return self
+            def commit(self): pass
+        class UnknownWrapper:
+            def __enter__(self): return registry[key]
+            def commit(self): pass
+        class Mixed(Session):
+            def __enter__(self):
+                if flag: return UnknownWrapper()
+                return self
+        class Plain:
+            def commit(self): pass
+        def other() -> UnknownWrapper: return UnknownWrapper()
+        def create() -> Plain: return Plain()
+        def test_good():
+            with Session() as s: s.commit()
+        def test_direct():
+            with Plain() as p: p.commit()
+        def test_unknown():
+            with UnknownWrapper() as w: w.commit()
+            with Mixed() as m: m.commit()
+            with create() as p: p.commit()
+        def test_rebound():
+            with Session() as s:
+                s.commit()
+                s = other()
+                s.commit()
+        def test_reused():
+            with Session() as s: s.commit()
+            with registry[key] as s: s.commit()
+        def test_unpack():
+            with Session() as (s, t): s.commit()
+        """,
+    )
+    index = DependencyGraph.from_directory(tmp_path)
+    assert index.find_related_tests("Session.commit") == ["db.test_good"]
+    assert index.find_related_tests("Plain.commit") == ["db.test_direct"]
+    assert not index.find_related_tests("UnknownWrapper.commit")
+
+
+def test_async_with_uses_only_async_entry(services):
+    write(
+        services,
+        "remote.py",
+        """
+        from services import Reader, Shadow
+        class SyncOnly:
+            def __enter__(self) -> Shadow: return Shadow()
+            def fetch(self): pass
+        class AsyncSession(SyncOnly):
+            async def __aenter__(self): return self
+            async def fetch(self): pass
+        class Pool(SyncOnly):
+            async def __aenter__(self) -> Reader: return Reader()
+        class Unknown(SyncOnly):
+            async def __aenter__(self): return choose()
+        async def test_async():
+            async with AsyncSession() as s: await s.fetch()
+            async with Pool() as client: client.fetch()
+        async def test_missing():
+            async with SyncOnly() as s: await s.fetch()
+            async with Unknown() as u: await u.fetch()
+        def test_sync():
+            with AsyncSession() as s: s.fetch()
+        """,
+    )
+    index = DependencyGraph.from_directory(services)
+    assert index.find_related_tests("AsyncSession.fetch") == ["remote.test_async"]
+    assert index.find_related_tests("Reader.fetch") == ["remote.test_async"]
+    assert index.find_related_tests("Shadow.fetch") == ["remote.test_sync"]
+    assert not index.find_related_tests("SyncOnly.fetch")

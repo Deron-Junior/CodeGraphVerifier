@@ -73,7 +73,7 @@ cases and reports `ceil(avg_chars / 4)` as an approximate token count.
 The [published run](../README.md#fixed-budget-benchmark) used Python 3.12.16,
 NetworkX 3.7, rank-bm25 0.2.2, scikit-learn 1.10.0 and NumPy 2.5.5.
 
-Compared with `62a3395`, prioritising private helpers left the synthetic JSON
+Compared with `ae65a1e`, inferring context manager targets left the synthetic JSON
 unchanged across all five projects, three budgets and three strategies.
 
 | Character cap | Test recall before | Test recall after | Mean chars before | Mean chars after |
@@ -142,23 +142,23 @@ The local Python 3.12.16 run used three reconstructed reports from one
 CodeGraphVerifier commit pair, `8200dab` to `0080a5f`. All three tests failed
 on the parent and passed on the fix. No LLM ran. Since there was one repository,
 its means equal the aggregate over all 27 slices. Mean cold time to construct
-the shared graph and lexical index was **108.4 ms** per task, excluding Git
+the shared graph and lexical index was **118.9 ms** per task, excluding Git
 export. Warm times cover ranking and rendering on that index, excluding scoring
 and test execution. Timings vary with hardware and load.
 
 | Token cap | Method | Recall@5 | Test recall | Mean warm query | Mean estimated tokens |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 500 | `text_grep` | 0.0% | 0.0% | 10.45 ms | 500.0 |
-| 500 | `lexical_only` | 22.2% | 0.0% | 1.32 ms | 500.0 |
-| 500 | `graph_hybrid` | 22.2% | 0.0% | 4.51 ms | 500.0 |
-| 1000 | `text_grep` | 0.0% | 0.0% | 10.41 ms | 1000.0 |
-| 1000 | `lexical_only` | 33.3% | 0.0% | 1.45 ms | 1000.0 |
-| 1000 | `graph_hybrid` | 33.3% | 0.0% | 4.10 ms | 1000.0 |
-| 2000 | `text_grep` | 0.0% | 0.0% | 10.61 ms | 2000.0 |
-| 2000 | `lexical_only` | 44.4% | 0.0% | 1.56 ms | 1769.7 |
-| 2000 | `graph_hybrid` | 33.3% | 0.0% | 4.48 ms | 1999.7 |
+| 500 | `text_grep` | 0.0% | 0.0% | 11.29 ms | 500.0 |
+| 500 | `lexical_only` | 22.2% | 0.0% | 1.60 ms | 500.0 |
+| 500 | `graph_hybrid` | 22.2% | 0.0% | 5.06 ms | 500.0 |
+| 1000 | `text_grep` | 0.0% | 0.0% | 10.76 ms | 1000.0 |
+| 1000 | `lexical_only` | 33.3% | 0.0% | 1.49 ms | 1000.0 |
+| 1000 | `graph_hybrid` | 33.3% | 0.0% | 4.95 ms | 1000.0 |
+| 2000 | `text_grep` | 0.0% | 0.0% | 11.02 ms | 2000.0 |
+| 2000 | `lexical_only` | 44.4% | 0.0% | 1.86 ms | 1769.7 |
+| 2000 | `graph_hybrid` | 33.3% | 0.0% | 5.26 ms | 1999.7 |
 
-Graph Recall@5 stayed at 22.2%, 33.3% and 33.3% after prioritising private helpers.
+Graph Recall@5 stayed at 22.2%, 33.3% and 33.3% after adding context manager support.
 All three tests were introduced in the fix, so this sample cannot distinguish
 test selectors. The fixture in pytest also includes a searchable failing test.
 Manual review of the historical misses found three patterns.
@@ -264,47 +264,71 @@ python -m benchmarks.tinydb_controls --manifest $manifest --output "$work/contro
 python -m benchmarks.historical --manifest $manifest --token-budgets 2000 --k 5 --patches "$work/controls.json" --output "$work/control-results.json"
 ```
 
+To measure graph reachability separately from selection within a slice,
+run this diagnostic with the same manifest. It prints the number of related
+tests, the number of known failures among them and the total known failures.
+
+```powershell
+@'
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from analyzer import DependencyGraph
+from benchmarks.historical import load_tasks
+from benchmarks._historical_git import export, tree
+
+task = next(t for t in load_tasks(Path(sys.argv[1])) if t.task_id == "tinydb-document-ids")
+with TemporaryDirectory() as tmp:
+    root = Path(tmp) / "tinydb"
+    export(task.repo_path, tree(task.repo_path, task.parent_commit), root)
+    graph = DependencyGraph.from_directory(root)
+    related = set(graph.find_related_tests(task.reference_symbols[0]))
+    expected = {s.replace(".py::", ".").replace("/", ".") for s in task.regression_tests}
+    print(len(related), len(related & expected), len(expected))
+'@ | python - $manifest
+```
+
 ### Measured results
 
 One repository contributed two equally weighted tasks. The repository and
 aggregate means therefore coincide. The existing-test column covers only
-the document ID task. Cold indexing averaged 153.5 ms per task. The source
+the document ID task. Cold indexing averaged 163.0 ms per task. The source
 cap includes headers and separators at four characters per estimated token.
 
 | Budget | Method | Recall@5 | Existing test recall | Warm query | Mean estimated tokens |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 500 | `text_grep` | 0% | 0% | 16.50 ms | 500 |
-| 500 | `lexical_only` | 50% | 0% | 2.94 ms | 500 |
-| 500 | `graph_hybrid` | 50% | 0% | 6.76 ms | 500 |
-| 1000 | `text_grep` | 0% | 0% | 14.23 ms | 1000 |
-| 1000 | `lexical_only` | 50% | 0% | 2.48 ms | 1000 |
-| 1000 | `graph_hybrid` | 50% | 0% | 4.98 ms | 1000 |
-| 2000 | `text_grep` | 0% | 0% | 13.75 ms | 2000 |
-| 2000 | `lexical_only` | 50% | 0% | 2.80 ms | 2000 |
-| 2000 | `graph_hybrid` | **100%** | **16.7%** | 5.51 ms | 1892.0 |
+| 500 | `text_grep` | 0% | 0% | 14.13 ms | 500 |
+| 500 | `lexical_only` | 50% | 0% | 2.79 ms | 500 |
+| 500 | `graph_hybrid` | 50% | 0% | 6.36 ms | 500 |
+| 1000 | `text_grep` | 0% | 0% | 15.17 ms | 1000 |
+| 1000 | `lexical_only` | 50% | 0% | 2.36 ms | 1000 |
+| 1000 | `graph_hybrid` | 50% | 0% | 5.94 ms | 1000 |
+| 2000 | `text_grep` | 0% | 0% | 14.55 ms | 2000 |
+| 2000 | `lexical_only` | 50% | 0% | 3.09 ms | 2000 |
+| 2000 | `graph_hybrid` | **100%** | **16.7%** | 6.28 ms | 1892.0 |
 
 Both symbol rankers found `Query.matches` and `Query.search` at every budget.
-On the document ID parent, `TinyDB.__getattr__` forwards names to a method
-whose return annotation identifies `Table`. With typed delegation,
-`find_related_tests("tinydb.table.Table._update_table")` returned 30 tests,
-including five of the six failures. Four have annotated fixture parameters
-and one constructs the database directly. In `test_doc_ids_json` the resolver
-cannot infer the type bound by `with TinyDB(path) as _db`.
+On the document ID parent, the diagnostic printed **`38 6 6`**.
+At `ae65a1e`, `find_related_tests("tinydb.table.Table._update_table")`
+returned 30 tests including five failures. The new graph reaches all six.
+In `test_doc_ids_json`, `TinyDB.__enter__` returns `self`, so the resolver
+infers the type of `_db` in `with TinyDB(path) as _db`. It can then follow
+delegated calls such as `_db.insert_multiple(...)` to `Table._update_table`.
 
 Only complete test definitions in the slice count. The three seeds alone
 cost 4037 characters. At 2000 estimated tokens the graph selected three tests,
-down from six at `62a3395`. Both runs selected the same failing test,
-`test_cutom_mapping_type_with_json` (upstream spelling), keeping existing
-test recall at **1/6**. The CLI reports
+including one failure, `test_cutom_mapping_type_with_json` (upstream spelling).
+The 8000-character slice ended partway through `test_delete`. The next
+chunk, `test_doc_ids_json`, ends at character 9127 including headers and
+separators.
+Existing test recall remained **1/6 (16.7%)**. The CLI reports
 **8.3%** mean test recall across both tasks because the regex test first
 appeared in the fix. All other method and budget combinations scored zero.
 
-At 2000 tokens, the graph now places `Table._update_table` immediately after
-the seeds. Both `Table.insert_multiple` and `Table.remove` call it directly.
-Each contains a nested function, so the helper ranks fifth among complete
-non-test definitions, replacing `tests.conftest.db` at `62a3395`. Mean graph
-Recall@5 rose from **50% to 100%** at this budget and stayed at 50% at both
-smaller budgets. Timings are single local measurements.
+All 18 code slices, top-five lists and selected test sets matched `ae65a1e`.
+At 2000 tokens, `Table._update_table` still ranked fifth among complete
+non-test definitions. Mean graph Recall@5 stayed at **100%** at this budget
+and 50% at both smaller budgets. Timings are single local measurements.
 
 The [control exporter](tinydb_controls.py) takes only the upstream diff under
 `tinydb/`. It uses one unpaired `graph_hybrid` slot per task at 2000 tokens

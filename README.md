@@ -183,6 +183,14 @@ from a declaration or an assignment in `__init__`. For `self`, `cls` and
 zero-argument `super()`, C3 lookup starts from the class defining the method.
 Runtime subclass overrides can change that lookup.
 
+For `with expr as handle`, the resolver looks up `__enter__` in C3 order.
+Its return annotation can identify a different class. A `Self` annotation or
+an unambiguous `return self` preserves the receiver type. If the class has
+no entry method, only a direct call to a known local constructor can supply
+the type. `async with` requires a matching `async def __aenter__`. Inference
+applies to simple names and skips unpacking and attribute targets. Conflicting
+assignments anywhere in the same scope invalidate the inferred type.
+
 For a missing instance method, the resolver recognises a plain `__getattr__`
 that returns `getattr(self.backend, name)` or `getattr(self.factory(...), name)`.
 The field or factory must resolve to one repository class. Lookup checks the
@@ -319,8 +327,8 @@ per slice, using four characters per token.
 | 8000 | `graph_hybrid` | 100.0% | 100.0% | 100.0% | 66.7% | 1900.6 | 476 |
 
 Only complete test definitions in the slice are eligible. The graph method
-also requires a call path to a seed or a direct local helper. Prioritising private helpers
-left all 45 synthetic results unchanged, including graph test recall of
+also requires a call path to a seed or a direct local helper. Inferring context
+manager targets left all 45 synthetic results unchanged, including graph test recall of
 80%, 84% and 100%. This small synthetic run measures retrieval only.
 See [cases and scoring](benchmarks/README.md).
 
@@ -346,8 +354,8 @@ including headers and separators. The table shows mean reference-symbol recall a
 | 1000 | 0.0% | 33.3% | 33.3% |
 | 2000 | 0.0% | 44.4% | 33.3% |
 
-Graph Recall@5 stayed unchanged after moving private helpers ahead of callers.
-At 2000 tokens on `cgv-fields`, two private helpers and a direct caller now
+Graph Recall@5 stayed unchanged after adding context manager support.
+At 2000 tokens on `cgv-fields`, two private helpers and a direct caller
 follow the two non-test seeds in the first five definitions. Only the start
 of the reference method `Resolver.resolve` fits in the graph slice.
 
@@ -363,20 +371,21 @@ The [pinned manifest](benchmarks/external_corpus.json) covers two independent
 fixes in [TinyDB](https://github.com/msiemens/tinydb). All six existing
 regressions for document IDs and one new regression for regex flags failed
 on their respective parents and passed on the fixes. The table shows mean
-reference-symbol recall at five across the two tasks. The baseline is
-`62a3395`, which placed direct callers ahead of private helpers.
+reference-symbol recall at five across the two tasks. All 18 code slices and
+selected test sets matched the previous run at `ae65a1e`.
 
-| Estimated token cap | `text_grep` | `lexical_only` | `graph_hybrid` before | `graph_hybrid` now |
-| ---: | ---: | ---: | ---: | ---: |
-| 500 | 0% | 50% | 50% | 50% |
-| 1000 | 0% | 50% | 50% | 50% |
-| 2000 | 0% | 50% | 50% | **100%** |
+| Estimated token cap | `text_grep` | `lexical_only` | `graph_hybrid` |
+| ---: | ---: | ---: | ---: |
+| 500 | 0% | 50% | 50% |
+| 1000 | 0% | 50% | 50% |
+| 2000 | 0% | 50% | **100%** |
 
-At 2000 tokens, `Table._update_table` ranked fifth and the same failing
-document ID test still fit in the slice. **Existing test recall held at
-1/6 (16.7%)**. It was zero at 500 and 1000 tokens and for both lexical
-baselines at all budgets. The graph connects five of the six failures to
-the helper through the facade. The sixth uses an untyped `with … as` binding.
+The graph now connects **6/6 failing document ID tests** to
+`Table._update_table`, up from 5/6. Resolving `with TinyDB(path) as _db`
+restored the missing path from `test_doc_ids_json`. At 2000 tokens the helper
+ranked fifth and only one failing test fit in the slice, so **existing test
+recall held at 1/6 (16.7%)**. It was zero at 500 and 1000 tokens and for
+both lexical baselines at all budgets.
 
 In an earlier positive control, both upstream patches passed the original
 suites and regression checks with zero new failures. Paired agent repair
@@ -447,6 +456,7 @@ full suite. The [benchmark protocol](benchmarks/README.md) defines the compariso
 - [x] Run paired patch generation and evaluation with offline and command adapters.
 - [x] Add incremental indexing and improve dispatch resolution.
 - [x] Trace calls through typed `__getattr__` delegation.
+- [x] Infer simple `with` and `async with` targets from context manager entry methods.
 - [x] Connect the paired runner to an OpenAI-compatible Chat Completions endpoint.
 - [-] Measure paired agent repair rates on an external historical bug corpus.
   TinyDB retrieval and patch replay are complete. Live generation is pending.
