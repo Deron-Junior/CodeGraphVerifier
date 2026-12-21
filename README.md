@@ -88,6 +88,9 @@ assert len(result["code_slice"]) <= 4000
 1. **Index.** Each module, class, function and method gets a document with its
    qualified name, path, signature details and docstring. Identifier splitting
    turns `parseHTTPResponse` and `parse_http_response` into the same three words.
+   Plural acronyms stay intact, so `IDs` matches `user_ids` and `URLs` matches
+   `fetch_urls`. The tokenizer filters common words such as `after` and `before`
+   from both the issue and the index.
 2. **Rank.** BM25+ and TF-IDF cosine similarity each contribute half of the score
    after scaling by the best match for that query. Scores are relative to the
    query. Use `locator.search(issue, top_k=5)` for just the ranked candidates.
@@ -330,8 +333,8 @@ per slice, using four characters per token.
 | 8000 | `graph_hybrid` | 100.0% | 100.0% | 100.0% | 66.7% | 1900.6 | 476 |
 
 Only complete test definitions in the slice are eligible. The graph method
-also requires a call path to a seed or a direct local helper. Ranking reachable
-tests by issue relevance left all 45 synthetic results unchanged, including graph test recall of
+also requires a call path to a seed or a direct local helper. The tokenizer
+change left all 45 synthetic results unchanged, including graph test recall of
 80%, 84% and 100%. This small synthetic run measures retrieval only.
 See [cases and scoring](benchmarks/README.md).
 
@@ -357,7 +360,7 @@ including headers and separators. The table shows mean reference-symbol recall a
 | 1000 | 0.0% | 33.3% | 33.3% |
 | 2000 | 0.0% | 44.4% | 33.3% |
 
-Graph Recall@5 stayed unchanged after ranking reachable tests by issue relevance.
+Graph Recall@5 stayed unchanged after the tokenizer update.
 At 2000 tokens on `cgv-fields`, two private helpers and a direct caller
 follow the two non-test seeds in the first five definitions. Only the start
 of the reference method `Resolver.resolve` fits in the graph slice.
@@ -374,21 +377,21 @@ The [pinned manifest](benchmarks/external_corpus.json) covers two independent
 fixes in [TinyDB](https://github.com/msiemens/tinydb). All six existing
 regressions for document IDs and one new regression for regex flags failed
 on their respective parents and passed on the fixes. The table shows mean
-reference-symbol recall at five across the two tasks. All 18 top-five lists
-matched the previous run at `109c1fc`.
+reference-symbol recall at five across the two tasks. The previous run at
+`bfd59b0` used the same budgets and issue descriptions.
 
 | Estimated token cap | `text_grep` | `lexical_only` | `graph_hybrid` |
 | ---: | ---: | ---: | ---: |
 | 500 | 0% | 50% | 50% |
-| 1000 | 0% | 50% | 50% |
+| 1000 | 0% | 50% | **100%** |
 | 2000 | 0% | 50% | **100%** |
 
-The graph still connects **6/6 failing document ID tests** to
-`Table._update_table`. At 2000 tokens the helper ranked fifth, but **existing
-test recall fell from 1/6 (16.7%) to 0/6**. All six failures scored zero.
-A passing test matched the word `after` and moved ahead of them. The 8000-character
-slice cut off the previously selected failure by 18 characters. Existing
-test recall stayed at zero for smaller budgets and both lexical baselines.
+At 1000 tokens, graph Recall@5 rose from 50% to **100%**. It stayed at
+100% at 2000 tokens. The graph still connects all six failing document ID
+tests to `Table._update_table`. Five now match the token `ids`. At both
+budgets, `test_doc_ids_json` fit in the graph slice, raising **existing test
+recall from 0/6 to 1/6 (16.7%)**. At 2000 tokens `lexical_only` also selected
+one failure, `test_update_ids`. No method selected a failure at 500 tokens.
 
 In an earlier positive control, both upstream patches passed the original
 suites and regression checks with zero new failures. Paired agent repair

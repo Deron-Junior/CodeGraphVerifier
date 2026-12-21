@@ -18,17 +18,20 @@ from analyzer.ast_parser import Symbol
 
 from .context import Impact, describe_impact
 
-# Keep acronyms together in names such as parseHTTPResponse.
+# Protect plural acronyms before camel-case splitting. The final s must end a word part.
+_PLURAL_ACRONYM = re.compile(r"(?<![A-Z])[A-Z]{2,}s(?![a-z])")
 _BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _WORD = re.compile(r"[^\W_]+")
 _STOP_WORDS = (
     "a an and are as at be by for from in is it of on or that the this to was when with "
+    "after before during since until first later still using several "
     "self cls py src и в во из к на не по при с что это"
 )
 _STOP = frozenset(_STOP_WORDS.split())
 
 
 def tokenize_text(text: str) -> list[str]:
+    text = _PLURAL_ACRONYM.sub(lambda match: f" {match[0].lower()} ", text)
     words = _WORD.findall(_BOUNDARY.sub(" ", text).casefold())
     return [word for word in words if word not in _STOP]
 

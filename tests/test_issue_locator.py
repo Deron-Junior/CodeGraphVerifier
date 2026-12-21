@@ -7,7 +7,63 @@ from unittest.mock import patch
 import pytest
 
 from analyzer import DependencyGraph
-from retriever.issue_locator import HybridIssueLocator
+from retriever.issue_locator import HybridIssueLocator, tokenize_text
+
+
+@pytest.mark.parametrize(
+    ("plural", "identifier"),
+    [
+        ("IDs", "user_ids"),
+        ("URLs", "fetch_urls"),
+        ("APIs", "rest_apis"),
+        ("DTOs", "load_dtos"),
+        ("HTTPs", "use_https"),
+    ],
+)
+def test_plural_acronyms_match_snake_case(plural: str, identifier: str):
+    assert tokenize_text(plural) == [plural.lower()]
+    assert tokenize_text(identifier) == [identifier.split("_")[0], plural.lower()]
+
+
+def test_acronym_boundaries_inside_compound_identifiers():
+    assert tokenize_text("fetchURLsByIDs") == ["fetch", "urls", "ids"]
+    assert tokenize_text("HTMLParser") == ["html", "parser"]
+    assert tokenize_text("parseHTTPResponse") == ["parse", "http", "response"]
+    assert tokenize_text("XMLHttpRequest") == ["xml", "http", "request"]
+    assert tokenize_text("HTTPUser") == ["http", "user"]
+
+
+def test_temporal_words_do_not_outrank_reachable_id_test(tmp_path: Path):
+    assert tokenize_text(
+        "After before during since until first later still using several cache timeout"
+    ) == ["cache", "timeout"]
+    (tmp_path / "accounts.py").write_text(
+        dedent('''
+            def reconcile_account():
+                """Reconcile stale account IDs."""
+                return True
+
+            def test_alpha_after_before():
+                assert reconcile_account()
+
+            def test_zeta_user_ids():
+                assert reconcile_account()
+        ''').lstrip(),
+        encoding="utf-8",
+    )
+    locator = HybridIssueLocator(tmp_path)
+    issue = "Reconcile stale account IDs after login before logout"
+    assert [s["name"] for s in locator.search(issue)] == [
+        "accounts.reconcile_account",
+        "accounts.test_zeta_user_ids",
+    ]
+    result = locator.locate(issue, max_chars=250, top_k=1)
+    assert result["related_tests"] == [
+        "accounts.test_alpha_after_before",
+        "accounts.test_zeta_user_ids",
+    ]
+    assert "def test_zeta_user_ids():\n    assert reconcile_account()" in result["code_slice"]
+    assert "def test_alpha" not in result["code_slice"]
 
 
 @pytest.fixture
