@@ -1,0 +1,36 @@
+[
+  {
+    "task_id": "tinydb-document-ids",
+    "repo_path": "tinydb",
+    "parent_commit": "cd03e43212052730203d5b28b2b0970e39132e12",
+    "fix_commit": "6f8663d3ed845f943e2c065abffb1f4d1147ed54",
+    "issue_description": "After inserting several documents, updating or removing them using the IDs returned by the database raises a KeyError. Updates and removals by condition can also return IDs that differ from the original ones.",
+    "reference_symbols": [
+      "tinydb.table.Table._update_table"
+    ],
+    "regression_tests": [
+      "tests/test_tinydb.py::test_update_ids",
+      "tests/test_tinydb.py::test_update_returns_ids",
+      "tests/test_tinydb.py::test_remove_ids",
+      "tests/test_tinydb.py::test_remove_returns_ids",
+      "tests/test_tinydb.py::test_doc_ids_json",
+      "tests/test_tinydb.py::test_cutom_mapping_type_with_json"
+    ],
+    "test_origin": "existing"
+  },
+  {
+    "task_id": "tinydb-regex-flags",
+    "repo_path": "tinydb",
+    "parent_commit": "18d73a15066a04c77f19ae9a8c03d582bd344c0d",
+    "fix_commit": "e83efcdf7df0a57db52c650f4bdf4fd9ae084f87",
+    "issue_description": "Running a case-insensitive regular expression query first changes the results of a later case-sensitive search for the same pattern. A name with different capitalization still matches even though the second query uses no flags.",
+    "reference_symbols": [
+      "tinydb.queries.Query.matches",
+      "tinydb.queries.Query.search"
+    ],
+    "regression_tests": [
+      "tests/test_queries.py::test_regex_flags_affect_hash_and_query_cache"
+    ],
+    "test_origin": "added_in_fix"
+  }
+]

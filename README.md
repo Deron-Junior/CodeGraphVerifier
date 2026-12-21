@@ -346,6 +346,25 @@ diamond regression and all 34 original tests. Measuring agent repair rates
 still requires paired model runs on independent bugs. See the
 [historical protocol, timings and misses](benchmarks/README.md#historical-bugs).
 
+## External TinyDB corpus
+
+The [pinned manifest](benchmarks/external_corpus.json) covers two independent
+fixes in [TinyDB](https://github.com/msiemens/tinydb). All six existing
+regressions for document IDs and one new regression for regex flags failed
+on their respective parents and passed on the fixes. Across 18 slices, mean
+reference-symbol recall at five was identical at all three budgets.
+
+| Estimated token caps | `text_grep` | `lexical_only` | `graph_hybrid` |
+| --- | ---: | ---: | ---: |
+| 500, 1000, 2000 | 0% | 50% | 50% |
+
+Both symbol rankers found the two regex methods and missed the document ID
+helper. No strategy selected any of the six existing failing tests. Both
+upstream implementation patches passed the original suites and regression
+checks with zero new failures. These were positive controls. No live model
+was available, so paired agent repair rates remain unmeasured.
+See [reproduction commands and results](benchmarks/README.md#tinydb-external-corpus).
+
 ## Paired agent evaluation
 
 The [agent runner](benchmarks/agent_eval.py) generates and checks one patch
@@ -353,7 +372,7 @@ per task, budget, retrieval method and seed. Each command receives the same
 model settings and system prompt. The only task inputs are the issue query
 and a bounded source slice from the parent revision.
 
-For an external experiment, copy the
+For another external experiment, copy the
 [manifest template](benchmarks/external_cases.example.json) to
 `benchmarks/external_cases.json`, replace its placeholders with pinned local
 repositories and validate the failures first.
@@ -410,7 +429,8 @@ full suite. The [benchmark protocol](benchmarks/README.md) defines the compariso
 - [x] Run paired patch generation and evaluation with offline and command adapters.
 - [x] Add incremental indexing and improve dispatch resolution.
 - [x] Connect the paired runner to an OpenAI-compatible Chat Completions endpoint.
-- [ ] Measure paired agent repair rates on an external historical bug corpus.
+- [-] Measure paired agent repair rates on an external historical bug corpus.
+  TinyDB retrieval and patch replay are complete. Live generation is pending.
 
 ## Contributing
 

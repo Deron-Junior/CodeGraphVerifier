@@ -218,6 +218,92 @@ As a separate positive control we replayed the known `src/analyzer` diff on
 new failures. This unpaired control verifies the harness. Agent repair rates
 remain unmeasured.
 
+## TinyDB external corpus
+
+The [tracked manifest](external_corpus.json) pins two direct parent/fix pairs
+from [TinyDB](https://github.com/msiemens/tinydb). We reconstructed each issue
+from the observed behavior without a symbol hint. We used the original pytest
+tests and made no changes to either revision.
+
+| Task | Parent | Fix | Test origin | Validated failures |
+| --- | --- | --- | --- | ---: |
+| `tinydb-document-ids` | [cd03e43](https://github.com/msiemens/tinydb/commit/cd03e43212052730203d5b28b2b0970e39132e12) | [6f8663d](https://github.com/msiemens/tinydb/commit/6f8663d3ed845f943e2c065abffb1f4d1147ed54) | `existing` | 6 |
+| `tinydb-regex-flags` | [18d73a1](https://github.com/msiemens/tinydb/commit/18d73a15066a04c77f19ae9a8c03d582bd344c0d) | [e83efcd](https://github.com/msiemens/tinydb/commit/e83efcdf7df0a57db52c650f4bdf4fd9ae084f87) | `added_in_fix` | 1 |
+
+The first fix changed only `tinydb/table.py`. All six tests in the unchanged
+`tests/test_tinydb.py` failed with missing IDs or unexpected ID types. The
+second fix added a test to `tests/test_queries.py`. We excluded that file
+from retrieval and overlaid it only for verification. The new test failed on
+the parent because two queries with different flags compared equal by hash.
+All seven targets passed on the corresponding fixed revisions.
+
+### Reproduce the TinyDB run
+
+Start in the CodeGraphVerifier root with the historical environment active.
+TinyDB's pytest configuration requires coverage options. The local run used
+Windows, CPython 3.12.16, pytest 9.2.0 and the two additional packages below.
+The clone needs full history. Copy the manifest beside the clone to resolve
+its relative `tinydb` path. The reports and diffs stay outside the project.
+
+```powershell
+uv pip install pytest-cov==7.0.0 coverage==7.10.7
+$work = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
+New-Item -ItemType Directory -Path $work
+git clone --no-checkout https://github.com/msiemens/tinydb.git "$work/tinydb"
+$manifest = "$work/external_corpus.json"
+Copy-Item benchmarks/external_corpus.json $manifest
+python -m benchmarks.historical --manifest $manifest --validate --token-budgets 500 1000 2000 --k 5 --output "$work/retrieval.json"
+python -m benchmarks.tinydb_controls --manifest $manifest --output "$work/controls.json"
+python -m benchmarks.historical --manifest $manifest --token-budgets 2000 --k 5 --patches "$work/controls.json" --output "$work/control-results.json"
+```
+
+### Measured results
+
+One repository contributed two equally weighted tasks. The repository and
+aggregate means therefore coincide. The existing-test column covers only
+the document ID task. Cold indexing averaged 131.4 ms per task. The source
+cap includes headers and separators at four characters per estimated token.
+
+| Budget | Method | Recall@5 | Existing test recall | Warm query | Mean estimated tokens |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 500 | `text_grep` | 0% | 0% | 13.72 ms | 500 |
+| 500 | `lexical_only` | 50% | 0% | 2.39 ms | 500 |
+| 500 | `graph_hybrid` | 50% | 0% | 23.24 ms | 500 |
+| 1000 | `text_grep` | 0% | 0% | 13.69 ms | 1000 |
+| 1000 | `lexical_only` | 50% | 0% | 2.31 ms | 1000 |
+| 1000 | `graph_hybrid` | 50% | 0% | 4.29 ms | 1000 |
+| 2000 | `text_grep` | 0% | 0% | 13.77 ms | 2000 |
+| 2000 | `lexical_only` | 50% | 0% | 2.59 ms | 2000 |
+| 2000 | `graph_hybrid` | 50% | 0% | 4.16 ms | 1203.5 |
+
+Both symbol rankers found `Query.matches` and `Query.search` at every budget.
+All methods missed `Table._update_table` in the first five results. At 2000
+tokens both symbol rankers surfaced public insertion and removal methods.
+No method selected any of the six existing failing tests.
+The hidden regex test was unavailable. The historical CLI's pooled test
+recall was also zero. Timings are single local measurements.
+
+The [control exporter](tinydb_controls.py) takes only the upstream diff under
+`tinydb/`. It uses one unpaired `graph_hybrid` slot per task at 2000 tokens
+to pass the known patch to the evaluator. Neither retrieval nor generation
+produced the patches.
+
+| Task | Original suite before | Original suite after | Regression rerun | New failures |
+| --- | --- | --- | ---: | ---: |
+| Document IDs | 110 passed, 6 failed, 1 skipped | 116 passed, 1 skipped | 6/6 | 0 |
+| Regex flags | 225 passed, 1 skipped | 225 passed, 1 skipped | 1/1 | 0 |
+
+The regression checks run separately and can overlap the original suite.
+No endpoint was configured and local Ollama refused the connection.
+**Paired agent repair rate is unmeasured.** To complete the experiment with
+a local model, set `CGV_OPENAI_BASE_URL` and `CGV_MODEL` in the environment,
+then run the following command using the same staged manifest.
+
+```powershell
+$adapter = 'python -I "{0}" --timeout 90' -f (Resolve-Path .\benchmarks\openai_adapter.py).Path
+python -m benchmarks.agent_eval --manifest $manifest --agent-cmd $adapter --pass-env CGV_OPENAI_BASE_URL --model $env:CGV_MODEL --token-budgets 500 1000 2000 --seeds 7 8 --timeout 120 --output "$work/agent-results.json"
+```
+
 ## Protocol for an external agent experiment
 
 1. Select bug reports with a reproducible failure and a known fixing commit.
@@ -246,8 +332,8 @@ time from subsequent queries.
 The local checks used a mock and a scripted process on a temporary two-commit
 Git repository. The CLI fixture returned a correct diff, a patch that broke
 an existing test and a malformed diff for three different seeds. Each method
-received all three seeds. These checks exercise the pipeline. **No live LLM
-or independent bug corpus has been evaluated.**
+received all three seeds. The [TinyDB run](#tinydb-external-corpus) separately
+tested retrieval and reference patches. **No live LLM has been evaluated.**
 
 ### Prepare a run
 
