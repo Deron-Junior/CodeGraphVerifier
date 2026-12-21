@@ -91,12 +91,15 @@ assert len(result["code_slice"]) <= 4000
 2. **Rank.** BM25+ and TF-IDF cosine similarity each contribute half of the score
    after scaling by the best match for that query. Scores are relative to the
    query. Use `locator.search(issue, top_k=5)` for just the ranked candidates.
-3. **Expand.** The locator merges reverse dependencies using the shortest
-   distance from any seed. It collects related tests along call paths even
-   beyond the impact depth.
+3. **Expand.** The impact graph records the shortest reverse distance from
+   any seed. With positive depth, the locator also follows one outgoing call
+   to a method of the same class or a function defined in the same module.
+   These helpers can reveal tests that reach shared code through a different
+   public entry point. Test discovery follows call paths beyond the depth limit.
 4. **Read.** The slice starts with the seeds, their direct callers and up to
-   `top_k` additional related tests. The next `top_k` lexical matches alternate
-   with remaining tests and more distant dependants. Only seeds drive expansion.
+   `top_k` additional related tests. It then alternates between local helpers,
+   the next `top_k` lexical matches and more distant expansion. Helpers with
+   one leading underscore come first within the helper list.
    The character budget includes headers and separators. The final snippet
    may be cut short. Graph metadata, seed scores and test names are returned
    separately. Use `max_chars=0` for metadata alone.
@@ -307,8 +310,8 @@ per slice, using four characters per token.
 | 8000 | `graph_hybrid` | 100.0% | 100.0% | 100.0% | 66.7% | 1900.6 | 476 |
 
 Only complete test definitions in the slice are eligible. The graph method
-also requires a call path to a seed. Interleaving lexical matches increased
-mean graph slice size by 52.8 characters at each cap. Test recall stayed at
+also requires a call path to a seed or a direct local helper. Adding helpers
+left all 45 synthetic results unchanged, including graph test recall of
 80%, 84% and 100%. This small synthetic run measures retrieval only.
 See [cases and scoring](benchmarks/README.md).
 
@@ -334,8 +337,8 @@ including headers and separators. The table shows mean reference-symbol recall a
 | 1000 | 0.0% | 33.3% | 33.3% |
 | 2000 | 0.0% | 44.4% | 33.3% |
 
-Graph Recall@5 was unchanged at all three caps. At 2000 tokens on `cgv-fields`,
-the fourth and fifth lexical matches now fit in the graph's first five complete
+Graph Recall@5 was unchanged after adding direct callees. At 2000 tokens on
+`cgv-fields`, the fourth and fifth lexical matches still fit in the first five complete
 non-test definitions. The reference method `Resolver.resolve` ranked sixth in
 raw search. A direct caller took one slot in the graph slice and the budget
 cut off the method before its end.
@@ -351,15 +354,20 @@ still requires paired model runs on independent bugs. See the
 The [pinned manifest](benchmarks/external_corpus.json) covers two independent
 fixes in [TinyDB](https://github.com/msiemens/tinydb). All six existing
 regressions for document IDs and one new regression for regex flags failed
-on their respective parents and passed on the fixes. Across 18 slices, mean
-reference-symbol recall at five was identical at all three budgets.
+on their respective parents and passed on the fixes. The table shows mean
+reference-symbol recall at five across the two tasks.
 
-| Estimated token caps | `text_grep` | `lexical_only` | `graph_hybrid` |
-| --- | ---: | ---: | ---: |
-| 500, 1000, 2000 | 0% | 50% | 50% |
+| Estimated token cap | `text_grep` | `lexical_only` | `graph_hybrid` before | `graph_hybrid` now |
+| ---: | ---: | ---: | ---: | ---: |
+| 500 | 0% | 50% | 50% | 50% |
+| 1000 | 0% | 50% | 50% | 50% |
+| 2000 | 0% | 50% | 50% | **100%** |
 
-Both symbol rankers found the two regex methods and missed the document ID
-helper. No strategy selected any of the six existing failing tests. Both
+At 2000 tokens, following direct calls from `Table.insert_multiple` and
+`Table.remove` placed `Table._update_table` fifth. The graph found two
+passing tests through shared code. **Existing test recall stayed at 0/6**
+for every method. Dynamic forwarding via `TinyDB.__getattr__` leaves those
+six tests without resolved call paths to the helper. Both
 upstream implementation patches passed the original suites and regression
 checks with zero new failures. These were positive controls. No live model
 was available, so paired agent repair rates remain unmeasured.

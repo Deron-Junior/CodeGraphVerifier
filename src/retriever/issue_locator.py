@@ -153,6 +153,23 @@ class HybridIssueLocator:
             related_tests=plan.related_tests,
         )
 
+    def _local_callees(self, seeds: list[str]) -> set[str]:
+        """Follow one resolved call to a sibling method or a module-level function."""
+        symbols = self.index.project.symbols
+        helpers = set()
+        for source, target, kind in self.index.graph.out_edges(seeds, keys=True):
+            if kind != "calls" or target in seeds:
+                continue
+            caller, callee = symbols[source], symbols[target]
+            local = target.rsplit(".", 1)[-1]
+            if local.startswith("__"):
+                continue  # Includes implicit constructor edges.
+            same_class = callee.kind == "method" and callee.parent == caller.parent
+            module_function = callee.kind == "function" and callee.parent == caller.module
+            if same_class or module_function:
+                helpers.add(target)
+        return helpers
+
     def plan(self, issue_description: str, *, top_k: int = 3, depth: int = 2) -> RetrievalPlan:
         """Expand ranked seeds once so several budgets can reuse the same ordering."""
         # Rank once. Only the first top_k matches drive graph expansion.
@@ -170,6 +187,12 @@ class HybridIssueLocator:
         nx.set_node_attributes(graph, distances, "distance")
         impact = describe_impact(self.index, graph)
         names = [seed["name"] for seed in seeds]
+        # Keep forward-only dependencies out of the reverse impact graph.
+        helpers = self._local_callees(names) if depth else set()
+        helper_tests: set[str] = set()
+        for helper in helpers:
+            helper_tests.update(self.index.find_related_tests(helper))
+        all_tests = tests | helper_tests
         callers = {
             source for source, _, kind in graph.in_edges(names, keys=True) if kind == "calls"
         }
@@ -180,7 +203,7 @@ class HybridIssueLocator:
                 continue
             if name in callers:
                 names.append(name)
-            elif name in tests:
+            elif name in all_tests:
                 continue  # Ordered separately, including tests beyond the impact depth.
             elif node["distance"] == 1:
                 # Importing or enclosing a seed is not a direct call.
@@ -190,18 +213,25 @@ class HybridIssueLocator:
 
         # Bound the test prefix so a large suite cannot crowd out lexical matches.
         related = sorted(
-            tests.difference(names), key=lambda n: (distances.get(n, depth + 1), n)
+            all_tests.difference(names),
+            key=lambda n: (n not in tests, distances.get(n, depth + 1), n),
         )
         names.extend(related[:top_k])
         reserved = set(names)
-        lexical = [s["name"] for s in matches[top_k:] if s["name"] not in reserved]
-        # A match present in both queues gets its lexical slot only.
-        promoted = set(lexical)
+        # Preserve lexical rank among equally private callees before breaking ties by name.
+        ranks = {s["name"]: i for i, s in enumerate(matches[top_k:])}
+        callees = sorted(
+            helpers - reserved,
+            key=lambda n: (not n.rsplit(".", 1)[-1].startswith("_"), ranks.get(n, top_k), n),
+        )
+        lexical = [n for n in ranks if n not in reserved and n not in helpers]
+        # Each symbol gets only its highest-priority slot across the three queues.
+        promoted = helpers.union(ranks)
         expansion = (n for n in related[top_k:] + distant if n not in promoted)
-        for pair in zip_longest(lexical, expansion):
-            names.extend(n for n in pair if n is not None)
+        for group in zip_longest(callees, lexical, expansion):
+            names.extend(n for n in group if n is not None)
         names.extend(n for n in references if n not in promoted)
-        return RetrievalPlan(seeds, impact, sorted(tests), names)
+        return RetrievalPlan(seeds, impact, sorted(all_tests), names)
 
     def slice_sources(self, names: list[str], budget: int) -> list[SourceChunk]:
         """Prefer seed definitions, avoid overlapping ranges and count headers in the budget."""

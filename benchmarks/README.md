@@ -40,15 +40,22 @@ source budget and cannot earn credit on their own.
 | --- | --- | --- |
 | `text_grep` | Whole Python files by distinct matching query tokens, then total hits and module name. Matching uses the locator's identifier splitting and stop words. | All complete tests in the slice |
 | `lexical_only` | All positive BM25+ and TF-IDF symbol matches, in score order, without expansion | All complete tests in the slice |
-| `graph_hybrid` | Three seeds, direct callers, reserved tests, then lexical matches interleaved with graph expansion | Complete tests in the slice that the call-path selector recommends |
+| `graph_hybrid` | Three seeds, direct callers, reserved tests, then local callees interleaved with lexical matches and graph expansion | Complete tests in the slice with a call path to a seed or a direct local callee |
 
 The graph method ranks once. Only the first three matches seed the depth-two
-impact graph. Direct callers need a `calls` edge. Up to three additional
-call-path tests follow, ordered by impact distance and qualified name. Tests
-beyond the depth limit sort after those inside it. The next three positive
-lexical matches alternate with remaining tests and more distant dependants,
-starting with a lexical match. Each symbol gets one slot. Functions that
-only import or enclose a seed come last unless independently ranked.
+reverse impact graph. The locator separately follows outgoing `calls` edges
+one hop to methods of the same class and top-level functions of the same
+module. It skips double-underscore names, including implicit constructors.
+The impact graph retains its original reverse distances.
+
+Seeds and direct callers lead the slice. Up to three additional tests follow.
+Tests reaching a seed take precedence over those reaching only a helper.
+Within each group, tests sort by impact distance and name, with tests beyond
+the depth limit last. The next slots rotate between local callees, the next
+three lexical matches and remaining tests or more distant dependants.
+Single-underscore helpers come first, with ties broken by lexical rank and
+qualified name. Each symbol gets one slot. Functions that only import or
+enclose a seed come last unless independently ranked.
 
 The JSON contains one row per case, budget and method in `results`. Inspect
 `visible_tests` alongside `tests` to distinguish incidental text matches from
@@ -65,14 +72,14 @@ cases and reports `ceil(avg_chars / 4)` as an approximate token count.
 The [published run](../README.md#fixed-budget-benchmark) used Python 3.12.16,
 NetworkX 3.7, rank-bm25 0.2.2, scikit-learn 1.10.0 and NumPy 2.5.5.
 
-Compared with the previous ordering at `fd188e1`, the graph slices included
-more source. All synthetic recall and precision scores stayed the same.
+Compared with `7ef368f`, the direct callee expansion left the synthetic JSON
+unchanged across all five projects, three budgets and three strategies.
 
 | Character cap | Test recall before | Test recall after | Mean chars before | Mean chars after |
 | ---: | ---: | ---: | ---: | ---: |
-| 2000 | 80.0% | 80.0% | 1065.6 | 1118.4 |
-| 4000 | 84.0% | 84.0% | 1465.6 | 1518.4 |
-| 8000 | 100.0% | 100.0% | 1847.8 | 1900.6 |
+| 2000 | 80.0% | 80.0% | 1118.4 | 1118.4 |
+| 4000 | 84.0% | 84.0% | 1518.4 | 1518.4 |
+| 8000 | 100.0% | 100.0% | 1900.6 | 1900.6 |
 
 ## Historical bugs
 
@@ -134,23 +141,23 @@ The local Python 3.12.16 run used three reconstructed reports from one
 CodeGraphVerifier commit pair, `8200dab` to `0080a5f`. All three tests failed
 on the parent and passed on the fix. No LLM ran. Since there was one repository,
 its means equal the aggregate over all 27 slices. Mean cold time to construct
-the shared graph and lexical index was **102.5 ms** per task, excluding Git
+the shared graph and lexical index was **106.7 ms** per task, excluding Git
 export. Warm times cover ranking and rendering on that index, excluding scoring
 and test execution. Timings vary with hardware and load.
 
 | Token cap | Method | Recall@5 | Test recall | Mean warm query | Mean estimated tokens |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 500 | `text_grep` | 0.0% | 0.0% | 10.5 ms | 500.0 |
-| 500 | `lexical_only` | 22.2% | 0.0% | 1.3 ms | 500.0 |
-| 500 | `graph_hybrid` | 22.2% | 0.0% | 3.8 ms | 500.0 |
+| 500 | `text_grep` | 0.0% | 0.0% | 10.8 ms | 500.0 |
+| 500 | `lexical_only` | 22.2% | 0.0% | 1.4 ms | 500.0 |
+| 500 | `graph_hybrid` | 22.2% | 0.0% | 4.5 ms | 500.0 |
 | 1000 | `text_grep` | 0.0% | 0.0% | 10.3 ms | 1000.0 |
-| 1000 | `lexical_only` | 33.3% | 0.0% | 1.3 ms | 1000.0 |
-| 1000 | `graph_hybrid` | 33.3% | 0.0% | 3.4 ms | 1000.0 |
-| 2000 | `text_grep` | 0.0% | 0.0% | 10.2 ms | 2000.0 |
-| 2000 | `lexical_only` | 44.4% | 0.0% | 1.5 ms | 1769.7 |
-| 2000 | `graph_hybrid` | 33.3% | 0.0% | 3.8 ms | 1999.7 |
+| 1000 | `lexical_only` | 33.3% | 0.0% | 1.4 ms | 1000.0 |
+| 1000 | `graph_hybrid` | 33.3% | 0.0% | 4.2 ms | 1000.0 |
+| 2000 | `text_grep` | 0.0% | 0.0% | 10.6 ms | 2000.0 |
+| 2000 | `lexical_only` | 44.4% | 0.0% | 1.7 ms | 1769.7 |
+| 2000 | `graph_hybrid` | 33.3% | 0.0% | 4.4 ms | 1999.7 |
 
-Graph Recall@5 stayed at 22.2%, 33.3% and 33.3% after interleaving.
+Graph Recall@5 stayed at 22.2%, 33.3% and 33.3% after adding direct callees.
 All three tests were introduced in the fix, so this sample cannot distinguish
 test selectors. The fixture in pytest also includes a searchable failing test.
 Manual review of the historical misses found three patterns.
@@ -261,27 +268,37 @@ python -m benchmarks.historical --manifest $manifest --token-budgets 2000 --k 5 
 
 One repository contributed two equally weighted tasks. The repository and
 aggregate means therefore coincide. The existing-test column covers only
-the document ID task. Cold indexing averaged 131.4 ms per task. The source
+the document ID task. Cold indexing averaged 139.6 ms per task. The source
 cap includes headers and separators at four characters per estimated token.
 
 | Budget | Method | Recall@5 | Existing test recall | Warm query | Mean estimated tokens |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 500 | `text_grep` | 0% | 0% | 13.72 ms | 500 |
-| 500 | `lexical_only` | 50% | 0% | 2.39 ms | 500 |
-| 500 | `graph_hybrid` | 50% | 0% | 23.24 ms | 500 |
-| 1000 | `text_grep` | 0% | 0% | 13.69 ms | 1000 |
-| 1000 | `lexical_only` | 50% | 0% | 2.31 ms | 1000 |
-| 1000 | `graph_hybrid` | 50% | 0% | 4.29 ms | 1000 |
-| 2000 | `text_grep` | 0% | 0% | 13.77 ms | 2000 |
-| 2000 | `lexical_only` | 50% | 0% | 2.59 ms | 2000 |
-| 2000 | `graph_hybrid` | 50% | 0% | 4.16 ms | 1203.5 |
+| 500 | `text_grep` | 0% | 0% | 13.84 ms | 500 |
+| 500 | `lexical_only` | 50% | 0% | 2.20 ms | 500 |
+| 500 | `graph_hybrid` | 50% | 0% | 5.14 ms | 500 |
+| 1000 | `text_grep` | 0% | 0% | 13.41 ms | 1000 |
+| 1000 | `lexical_only` | 50% | 0% | 2.11 ms | 1000 |
+| 1000 | `graph_hybrid` | 50% | 0% | 4.43 ms | 1000 |
+| 2000 | `text_grep` | 0% | 0% | 13.54 ms | 2000 |
+| 2000 | `lexical_only` | 50% | 0% | 2.54 ms | 2000 |
+| 2000 | `graph_hybrid` | **100%** | 0% | 4.63 ms | 1850.5 |
 
 Both symbol rankers found `Query.matches` and `Query.search` at every budget.
-All methods missed `Table._update_table` in the first five results. At 2000
-tokens both symbol rankers surfaced public insertion and removal methods.
-No method selected any of the six existing failing tests.
-The hidden regex test was unavailable. The historical CLI's pooled test
-recall was also zero. Timings are single local measurements.
+On the document ID task, two seeds already had outgoing `calls` edges to
+`Table._update_table`. The previous plan at `7ef368f` only expanded callers.
+The new plan follows both `Table.insert_multiple` and `Table.remove` to the
+same helper and includes it once. The seed chunks alone cost 4037 characters,
+so the helper cannot fit at 500 or 1000 estimated tokens. At 2000 tokens its
+complete definition ranked fifth. Mean graph Recall@5 rose from 50% to 100%
+at this cap and mean slice size grew from 1203.5 to 1850.5 estimated tokens.
+This result covers just two tasks. Timings are single local measurements.
+
+The helper revealed `test_drop_table` and `test_gc` through explicit calls
+to `Table.insert`. Both pass on the parent. The six failing tests use a
+database facade that dynamically forwards operations via `__getattr__`.
+The resolver has no call path from these tests to the helper. All three
+strategies still selected zero of six. The hidden regex test was unavailable,
+so pooled test recall also stayed at zero.
 
 The [control exporter](tinydb_controls.py) takes only the upstream diff under
 `tinydb/`. It uses one unpaired `graph_hybrid` slot per task at 2000 tokens

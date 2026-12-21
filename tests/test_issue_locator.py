@@ -189,6 +189,93 @@ def test_distant_lexical_match_is_reserved_once_despite_many_tests(tmp_path: Pat
     assert len(plan.related_tests) == 5
 
 
+def test_private_callee_and_sibling_test_survive_a_small_budget(tmp_path: Path):
+    (tmp_path / "queueing.py").write_text(
+        dedent('''
+            class Queue:
+                def update(self, items):
+                    """Reconcile pending reservations."""
+                    return self._apply_batch(items)
+
+                def remove(self):
+                    return self._apply_batch([])
+
+                def _apply_batch(self, items):
+                    return len(items)
+
+                def _unused(self):
+                    return -1
+
+            def submit():
+                return Queue().update([1])
+        ''').lstrip(),
+        encoding="utf-8",
+    )
+    (tmp_path / "test_api.py").write_text(
+        "from queueing import Queue, submit\n\n"
+        "def test_submit():\n    assert submit() == 1\n\n"
+        "def test_empty():\n    assert Queue().remove() == 0\n\n"
+        "def test_unused():\n    assert Queue()._unused() == -1\n",
+        encoding="utf-8",
+    )
+    locator = HybridIssueLocator(tmp_path)
+    issue = "Reconcile pending reservations"
+    assert locator.index.find_related_tests("queueing.Queue.update") == ["test_api.test_submit"]
+    plan = locator.plan(issue, top_k=1)
+    assert [s["name"] for s in plan.seeds] == ["queueing.Queue.update"]
+    assert plan.names[:4] == [
+        "queueing.Queue.update",
+        "queueing.submit",
+        "test_api.test_submit",
+        "queueing.Queue._apply_batch",
+    ]
+    assert plan.related_tests == ["test_api.test_empty", "test_api.test_submit"]
+    result = locator.locate(issue, max_chars=440, top_k=1)
+    assert result["related_tests"] == plan.related_tests
+    assert len(result["code_slice"]) <= 440
+    assert "return len(items)" in result["code_slice"]
+    assert "_unused" not in result["code_slice"]
+    assert "queueing.Queue._unused" not in plan.names
+    assert "queueing.Queue._apply_batch" not in {n["name"] for n in result["impact"]["nodes"]}
+
+
+def test_forward_expansion_stays_local_and_one_hop(tmp_path: Path):
+    (tmp_path / "other.py").write_text("def _external(): pass\n", encoding="utf-8")
+    (tmp_path / "pipeline.py").write_text(
+        dedent('''
+            from other import _external
+
+            def run():
+                """Synchronize shipments."""
+                announce()
+                _check()
+                _prepare()
+                _external()
+                Worker()._send()
+
+            def announce(): pass
+            def _check(): pass
+            def _prepare():
+                """Shipments."""
+                _nested()
+            def _nested(): pass
+
+            class Worker:
+                def _send(self): pass
+        ''').lstrip(),
+        encoding="utf-8",
+    )
+    locator = HybridIssueLocator(tmp_path)
+    plan = locator.plan("Synchronize shipments", top_k=1)
+    assert plan.names == [
+        "pipeline.run",
+        "pipeline._prepare",
+        "pipeline._check",
+        "pipeline.announce",
+    ]
+    assert locator.plan("Synchronize", top_k=1, depth=0).names == ["pipeline.run"]
+
+
 def test_code_budget_counts_headers_and_unicode(locator: HybridIssueLocator):
     issue = "возврат средств"
     for limit in [0, 1, 25, 55, 80, 500]:
